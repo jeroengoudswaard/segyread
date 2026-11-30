@@ -156,6 +156,16 @@ target_include_directories(segytest PRIVATE test)
 target_link_libraries(segytest PRIVATE segyviewercore)
 
 # --- segybench --------------------------------------------------------------
+# --- ZGY (COPILOT 72): OpenZGY, fetched and built as a static library. ----
+option(SEGY_WITH_ZGY "Read ZGY volumes with OpenZGY" ON)
+if(SEGY_WITH_ZGY)
+    include(cmake/openzgy.cmake)
+    add_executable(zgyprobe zgy/zgyprobe.cpp)
+    target_link_libraries(zgyprobe PRIVATE openzgy segycore)
+    add_executable(zgymake zgy/zgymake.cpp)
+    target_link_libraries(zgymake PRIVATE openzgy segycore)
+endif()
+
 add_executable(segybench bench/bench_main.cpp)
 target_include_directories(segybench PRIVATE test)
 target_link_libraries(segybench PRIVATE segyviewercore) # wiggle.cpp benchmark needs it; pulls in segycore too

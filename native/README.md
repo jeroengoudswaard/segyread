@@ -3509,6 +3509,48 @@ gain and AGC).
   f-k path matches the direct one (< 1e-4), mutes, robust clip in the
   wiggle test.
 
+### ZGY, stage 1: the OpenZGY dependency (2026-11-30, COPILOT 72)
+
+Brief: the user's `copilot_zgy_md.docx` (read ZGY natively and lazily, no
+conversion to SEG-Y, no invented headers, inline/crossline/slice access
+from the reader up, staged, validated against SEG-Y).
+
+- **Dependency:** OpenZGY's C++ library (Apache-2.0) with ZFP 0.5.5
+  (BSD-3), fetched at a pinned commit by `cmake/openzgy.cmake` and built
+  in as an OBJECT library (a STATIC one loses the file back ends that
+  register themselves with static initialisers: "Don't know how to
+  open"). Origin and licences: `native/THIRD_PARTY.md`. Option
+  `SEGY_WITH_ZGY` (on).
+- **`zgyprobe`** (not shipped): metadata, timed trace/inline/crossline/
+  slice reads, a trace-by-trace comparison with the same cube as SEG-Y,
+  and `--sgytime` for the same reads through TraceLab's SEG-Y access.
+  **`zgymake`** writes the first ni x nj traces of a SEG-Y as ZGY (test
+  data).
+- **Validated** on pyzgy's test pairs (5 x 5 x 50, inline 1-5, crossline
+  20-24): float32, rotated and translated cubes identical to the SEG-Y
+  (max |diff| 0), int16 and int8 within 1e-6; every SEG-Y trace's inline
+  and crossline (bytes 189/193) match the ZGY annotation, so neither axis
+  is transposed or reversed. Those files record no vertical unit
+  ("unknown"): the axis must not be labelled ms without it.
+- **Speed** (400 x 1500 x 2501 float32 cube made from paragon_x40, 6.9 GB;
+  ZFP snr 30: 0.80 GB; warm cache, 16 threads):
+
+  | Read | SEG-Y (TraceLab) | OpenZGY C++ | OpenZGY C++, ZFP | pyzgy | pyzgy, ZFP |
+  |---|---|---|---|---|---|
+  | open | -- | 2 ms | 2 ms | 113 ms | 80 ms |
+  | trace | 0.02-0.6 ms | 32 ms | 26 ms | 96 ms | 136 ms |
+  | inline (1500 traces) | 8-24 ms | 610-800 ms | 390-455 ms | 2260 ms | 3340 ms |
+  | crossline (400 traces) | 21-108 ms | 231 ms | 128 ms | 468 ms | 970 ms |
+  | time slice (600 000 traces) | 6-17 s | 206 ms | 134 ms | 201 ms | 905 ms |
+
+  OpenZGY C++ is 2-7x faster than pyzgy (pure Python; it needs the
+  separate `zfpy` for compressed files). SEG-Y wins a section along its
+  sort order; ZGY wins crosslines and, by 30-80x, slices. An inline costs
+  ZGY a whole 64-inline slab of bricks (~1 GB here for 15 MB of samples),
+  so caching that slab makes the next 63 inlines nearly free; ZFP is
+  faster than uncompressed (less to read) and 8.6x smaller. The file has
+  7 resolution levels (LOD) for quick overviews.
+
 ### Fifth round: curtain, spectra, Open with Analysis (2026-11-26)
 
 User list of 17 items plus the easy part of the comparison with Ewoud's
