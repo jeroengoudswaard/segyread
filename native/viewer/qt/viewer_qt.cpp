@@ -14161,6 +14161,13 @@ void MainWindow::registerDataset(std::shared_ptr<Dataset> dataset) {
                         [&](const std::shared_ptr<Dataset>& d) { return d->name == dataset->name; })) {
         dataset->name = baseName + " (" + std::to_string(suffix++) + ")";
     }
+#ifdef SEGY_HAVE_ZGY
+    // Never guess without saying so: a ZGY that doesn't state its vertical
+    // unit is shown as ms.
+    if (dataset->isZgy() && dataset->zgy->info().domain == segy::ZgyInfo::Domain::Unknown) {
+        flashStatusMessage("ZGY: the vertical unit is not stated in the file; shown as ms (Text Header has the details)");
+    }
+#endif
     datasetPool_.push_back(std::move(dataset));
     refreshAllDatasetSlotNames();
     refreshDatasetManager();

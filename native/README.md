@@ -3556,6 +3556,15 @@ gain and AGC).
   and the 400 x 1500 cube (display 19 ms a frame once cached).
 - The scale bar of a ZGY shows only while the view stays within one
   inline (across inlines a screen width is no distance).
+- **Volve** (`ST0202R08_PZ_PSDM_FULL_OFFSET_PP_TIME...32bit.zgy`, 1.54 GB,
+  385 x 605 x 1126, inline 9985-10369, crossline 1932-2536, rotated
+  survey, float32, 6 levels): zgyprobe inline 98 ms, crossline 66 ms,
+  slice 36 ms; TraceLab opens it in 2.0 s (working set 1.35 GB) and draws
+  the whole volume in 7 ms once cached. The file does not state its
+  vertical unit ("unknown", step 4): shown as ms with a status message
+  and the Text Header's note -- the file name says TIME. Not yet compared
+  with the same data as SEG-Y (none at hand), so orientation on real
+  data is checked by eye only; pyzgy's pairs are the numerical check.
 
 ### ZGY, stage 2: the ZGY data source (2026-12-01, COPILOT 72)
 
