@@ -84,6 +84,12 @@ struct BuildParams {
     const int64_t* traceIndexMap = nullptr;
     // When set, samples come from here (a ZGY volume) instead of fileBase.
     const TraceSource* source = nullptr;
+    // A source stored in bricks (ZGY): traces are a grid of
+    // gridCrosslines per inline in gridBrick^3 bricks. The finest level is
+    // then built brick column by brick column, so every brick is read once
+    // whatever the cache. 0 = plain trace order.
+    int64_t gridCrosslines = 0;
+    int gridBrick = 0;
 };
 
 // Progress callback invoked from the calling thread's caller (i.e. called

@@ -1,5 +1,8 @@
 #include "viewer_qt.h"
 #include "print_dialog.h"
+#ifdef SEGY_HAVE_ZGY
+#include "zgy_volume.h"
+#endif
 #include "theme.h"
 
 #include "axis_ticks.h"
@@ -337,6 +340,8 @@ const char* identFieldLabel(IdentField f) {
         case IdentField::Offset: return "Offset";
         case IdentField::X: return "X";
         case IdentField::Y: return "Y";
+        case IdentField::Inline: return "Inline";
+        case IdentField::Crossline: return "Crossline";
     }
     return "";
 }
@@ -351,6 +356,8 @@ int32_t identFieldValue(const segy::TraceHeader& th, IdentField f) {
         case IdentField::Offset: return th.offset;
         case IdentField::X: return th.x;
         case IdentField::Y: return th.y;
+        case IdentField::Inline: return th.inlineNumber;
+        case IdentField::Crossline: return th.crosslineNumber;
     }
     return 0;
 }
@@ -458,6 +465,75 @@ void styleRecomputeButton(QPushButton* button, bool useful) {
 // Shared by SegyCanvas::makeRenderContext() and MainWindow's
 // compute-and-show Histogram/Spectrum methods -- same fields either way,
 // so kept in one place rather than two copies drifting apart.
+// --- Reading a dataset's traces, SEG-Y or ZGY (COPILOT 72) ----------------
+
+// Samples [s0, s0 + count) of trace t as float.
+void readTraceSamples(const Dataset& ds, int64_t t, int s0, int count, float* out) {
+#ifdef SEGY_HAVE_ZGY
+    if (ds.zgy) {
+        ds.zgy->read(t, s0, count, out, 0);
+        return;
+    }
+#endif
+    const uint8_t* base = ds.file.data() + segy::kHeaderTotalSize + size_t(t) * ds.traceStrideBytes;
+    const int sampleSize = segy::sampleFormatSizeBytes(ds.binHeader.formatCode);
+    segy::decodeSamples(base + segy::kTraceHeaderSize + size_t(s0) * size_t(sampleSize), out, size_t(count),
+                        ds.binHeader.formatCode);
+}
+
+// True for SEG-Y (the trace headers are real); ZGY has none.
+bool hasSegyHeaders(const Dataset& ds) { return !ds.zgy; }
+
+// The header values TraceLab uses. SEG-Y: parsed from the file. ZGY: only
+// what the volume really has -- the trace's sequence number, inline and
+// crossline numbers and world X/Y (CDP X/Y with scalar -100, and X/Y in
+// whole metres); every other field stays 0.
+segy::TraceHeader traceHeaderOf(const Dataset& ds, int64_t t) {
+#ifdef SEGY_HAVE_ZGY
+    if (ds.zgy) {
+        segy::TraceHeader h;
+        const int64_t nj = ds.zgy->info().crosslines;
+        const int64_t i = t / nj, j = t % nj;
+        h.traceSequenceFile = int32_t(t + 1);
+        h.inlineNumber = int32_t(std::lround(ds.zgy->inlineNumber(i)));
+        h.crosslineNumber = int32_t(std::lround(ds.zgy->crosslineNumber(j)));
+        double x = 0.0, y = 0.0;
+        ds.zgy->worldXY(i, j, &x, &y);
+        h.coordinateScalar = -100;
+        h.cdpX = int32_t(std::lround(x * 100.0));
+        h.cdpY = int32_t(std::lround(y * 100.0));
+        h.x = int32_t(std::lround(x));
+        h.y = int32_t(std::lround(y));
+        return h;
+    }
+#endif
+    return segy::parseTraceHeader(ds.file.data() + segy::kHeaderTotalSize + size_t(t) * ds.traceStrideBytes);
+}
+
+// The 240 header bytes of a trace TraceLab writes from this dataset. SEG-Y:
+// the input trace's own header. ZGY: TraceLab's own header (written by
+// TraceLab, not read from the ZGY): sequence numbers, inline/crossline at
+// 189/193, CDP X/Y at 181/185 with scalar -100, sample count and interval.
+void outputTraceHeader(const Dataset& ds, int64_t t, std::vector<uint8_t>& out) {
+    if (hasSegyHeaders(ds)) {
+        const uint8_t* base = ds.file.data() + segy::kHeaderTotalSize + size_t(t) * ds.traceStrideBytes;
+        out.assign(base, base + segy::kTraceHeaderSize);
+        return;
+    }
+    out.assign(segy::kTraceHeaderSize, 0);
+    const segy::TraceHeader h = traceHeaderOf(ds, t);
+    segy::writeI32BE(out.data() + 0, h.traceSequenceFile);
+    segy::writeI32BE(out.data() + 4, h.traceSequenceFile);
+    segy::writeI16BE(out.data() + 28, 1); // trace identification: seismic
+    segy::writeI16BE(out.data() + 70, h.coordinateScalar);
+    segy::writeI32BE(out.data() + 180, h.cdpX);
+    segy::writeI32BE(out.data() + 184, h.cdpY);
+    segy::writeI32BE(out.data() + 188, h.inlineNumber);
+    segy::writeI32BE(out.data() + 192, h.crosslineNumber);
+    segy::writeI16BE(out.data() + 114, ds.binHeader.samplesPerTrace);
+    segy::writeI16BE(out.data() + 116, ds.binHeader.sampleIntervalUs);
+}
+
 // Median distance between neighbouring traces over the first 500, from
 // CDP X/Y (or source X/Y) with the coordinate scalar; 0 without coordinates.
 double estimateTraceSpacing(const Dataset& ds) {
@@ -465,8 +541,7 @@ double estimateTraceSpacing(const Dataset& ds) {
     const int64_t count = std::min<int64_t>(ds.traceCount, 501);
     double px = 0.0, py = 0.0;
     for (int64_t t = 0; t < count; ++t) {
-        const segy::TraceHeader th =
-            segy::parseTraceHeader(ds.file.data() + segy::kHeaderTotalSize + size_t(t) * ds.traceStrideBytes);
+        const segy::TraceHeader th = traceHeaderOf(ds, t);
         const double scale = th.coordinateScalar < 0 ? 1.0 / -th.coordinateScalar
                              : th.coordinateScalar > 0 ? double(th.coordinateScalar)
                                                        : 1.0;
@@ -545,6 +620,9 @@ segy::RenderContext makeRenderContextFor(const Dataset& ds, segy::ThreadPool& po
     ctx.traceCount = ds.traceCount;
     ctx.traceStrideBytes = ds.traceStrideBytes;
     ctx.pool = &pool;
+#ifdef SEGY_HAVE_ZGY
+    ctx.source = ds.zgy.get();
+#endif
     return ctx;
 }
 
@@ -5745,7 +5823,7 @@ SegyOpenDialog::SegyOpenDialog(QWidget* parent) : QDialog(parent) {
     // Default to SEG-Y's usual extensions specifically (both cases, since
     // ext3/ext4 filesystems are case-sensitive) rather than "*" -- the user
     // can still widen or replace this by editing the box directly.
-    filterEdit_ = new QLineEdit(QDir::homePath() + "/*.sgy *.segy *.SGY *.SEGY");
+    filterEdit_ = new QLineEdit(QDir::homePath() + "/*.sgy *.segy *.zgy *.SGY *.SEGY *.ZGY");
     connect(filterEdit_, &QLineEdit::returnPressed, this, &SegyOpenDialog::refreshLists);
     layout->addWidget(filterEdit_);
 
@@ -6588,7 +6666,8 @@ std::string SegyCanvas::statusLineText() const {
     const double step = bh.sampleIntervalUs / 1000.0;
     const char* unit = app_.display.frequencyAxis ? "Hz" : app_.display.depthAxis ? "m" : "ms";
     const int format = bh.formatCode;
-    const char* formatName = format == 1 ? "IBM float" : format == 5 ? "IEEE float" : format == 2 ? "32-bit integer"
+    const char* formatName = app_.foreground->isZgy() ? "ZGY"
+                           : format == 1 ? "IBM float" : format == 5 ? "IEEE float" : format == 2 ? "32-bit integer"
                            : format == 3 ? "16-bit integer" : format == 8 ? "8-bit integer" : "format ?";
     const int64_t firstTrace = int64_t(std::max(0.0, std::floor(app_.view.traceStart))) + 1;
     const int64_t lastTrace = std::min<int64_t>(app_.foreground->traceCount, int64_t(std::ceil(app_.view.traceEnd)));
@@ -6641,13 +6720,9 @@ HoverInfo SegyCanvas::currentHoverInfo() const {
 
     int64_t traceIdx = std::clamp<int64_t>(int64_t(traceCoord), 0, std::max<int64_t>(0, app_.foreground->traceCount - 1));
     int sampleIdx = std::clamp(int(sampleCoord), 0, std::max(0, int(app_.foreground->binHeader.samplesPerTrace) - 1));
-    const uint8_t* fileBase = app_.foreground->file.data();
-    const uint8_t* traceBase = fileBase + segy::kHeaderTotalSize + size_t(traceIdx) * app_.foreground->traceStrideBytes;
-    segy::TraceHeader th = segy::parseTraceHeader(traceBase);
-    int sampleSize = segy::sampleFormatSizeBytes(app_.foreground->binHeader.formatCode);
-    const uint8_t* sampleBase = traceBase + segy::kTraceHeaderSize + size_t(sampleIdx) * size_t(sampleSize);
+    segy::TraceHeader th = traceHeaderOf(*app_.foreground, traceIdx);
     float value = 0.0f;
-    segy::decodeSamples(sampleBase, &value, 1, app_.foreground->binHeader.formatCode);
+    readTraceSamples(*app_.foreground, traceIdx, sampleIdx, 1, &value);
 
     info.valid = true;
     info.traceIdx = app_.xf.active ? app_.xf.traceOffset + traceIdx * app_.xf.traceStride : traceIdx;
@@ -6841,13 +6916,8 @@ void SegyCanvas::paintIdentText(QPainter& painter, const segy::ChromeLayout& chr
     }
     if (idents.plotField < 0 && topRows == 0 && bottomRows == 0) return;
 
-    const uint8_t* fileBase = app_.foreground->file.data();
-    size_t stride = app_.foreground->traceStrideBytes;
     int64_t traceCount = app_.foreground->traceCount;
-    auto headerAt = [&](int64_t idx) {
-        const uint8_t* traceBase = fileBase + segy::kHeaderTotalSize + size_t(idx) * stride;
-        return segy::parseTraceHeader(traceBase);
-    };
+    auto headerAt = [&](int64_t idx) { return traceHeaderOf(*app_.foreground, idx); };
 
     QFont font = axisFont();
     QFontMetrics fm(font);
@@ -6991,8 +7061,7 @@ void SegyCanvas::paintIdentOverlayLines(QPainter& painter, const segy::ChromeLay
         QPainterPath path;
         bool havePoint = false;
         for (int64_t idx : ticks) {
-            const uint8_t* traceBase = fileBase + segy::kHeaderTotalSize + size_t(idx) * stride;
-            segy::TraceHeader th = segy::parseTraceHeader(traceBase);
+            segy::TraceHeader th = traceHeaderOf(*app_.foreground, idx);
             double timeMs = double(identFieldValue(th, field));
             double sampleCoord = timeMs / sampleIntervalMs;
             bool inRange = sampleCoord >= app_.view.sampleStart && sampleCoord <= app_.view.sampleEnd;
@@ -7422,7 +7491,16 @@ void SegyCanvas::paintEvent(QPaintEvent*) {
         if (app_.showScaleBar && !app_.display.frequencyAxis && !app_.xf.active) {
             const double spacing = traceSpacingOf(*app_.foreground);
             const double tracesAcross = app_.view.traceEnd - app_.view.traceStart;
-            if (spacing > 0.0 && tracesAcross > 0.0) {
+            // A ZGY volume in inline order: a distance only within one inline.
+            bool oneLine = true;
+#ifdef SEGY_HAVE_ZGY
+            if (app_.foreground->isZgy()) {
+                const int64_t nj = app_.foreground->zgy->info().crosslines;
+                oneLine = int64_t(std::floor(app_.view.traceStart)) / nj ==
+                          std::max<int64_t>(0, int64_t(std::ceil(app_.view.traceEnd)) - 1) / nj;
+            }
+#endif
+            if (spacing > 0.0 && tracesAcross > 0.0 && oneLine) {
                 drawScaleBar(painter, QRect(kCanvasMargin + chrome.plotX, topInset, chrome.plotWidth, insetHeight),
                              tracesAcross * spacing, datasetLabelPosition_ == DatasetLabelPosition::BottomRight);
             }
@@ -7851,14 +7929,20 @@ void applyDefaultSortIdents(AppState& app) {
     const Dataset& ds = *app.foreground;
     const int64_t n = std::min<int64_t>(ds.traceCount, 5000);
     if (n <= 0) return;
-    const IdentField candidates[] = {IdentField::FieldRecord, IdentField::Cdp, IdentField::Offset};
+    if (ds.isZgy()) {
+        // A ZGY volume is in inline order: inline and crossline on top.
+        app.idents.topEnabled[int(IdentField::Inline)] = true;
+        app.idents.topEnabled[int(IdentField::Crossline)] = true;
+        return;
+    }
+    const IdentField candidates[] = {IdentField::FieldRecord, IdentField::Cdp, IdentField::Offset, IdentField::Inline,
+                                     IdentField::Crossline};
     std::vector<std::pair<int64_t, IdentField>> changing;
     for (IdentField field : candidates) {
         int64_t changes = 0;
         int32_t previous = 0;
         for (int64_t t = 0; t < n; ++t) {
-            const uint8_t* base = ds.file.data() + segy::kHeaderTotalSize + size_t(t) * ds.traceStrideBytes;
-            const int32_t value = identFieldValue(segy::parseTraceHeader(base), field);
+            const int32_t value = identFieldValue(traceHeaderOf(ds, t), field);
             if (t > 0 && value != previous) ++changes;
             previous = value;
         }
@@ -7867,7 +7951,8 @@ void applyDefaultSortIdents(AppState& app) {
     std::stable_sort(changing.begin(), changing.end(),
                      [](const auto& a, const auto& b) { return a.first < b.first; });
     if (changing.empty()) changing.push_back({0, IdentField::TraceSequenceLine});
-    for (const auto& entry : changing) app.idents.topEnabled[int(entry.second)] = true;
+    // At most 4 rows on top (the Idents menu's own limit).
+    for (size_t k = 0; k < changing.size() && k < 4; ++k) app.idents.topEnabled[int(changing[k].second)] = true;
 }
 } // namespace
 
@@ -8067,6 +8152,7 @@ void SegyCanvas::startLoading(const std::filesystem::path& path, std::vector<std
                     dataset->binHeader = result.binHeader;
                     dataset->traceCount = result.traceCount;
                     dataset->traceStrideBytes = result.traceStrideBytes;
+                    dataset->zgy = result.zgy; // a ZGY volume: samples come from it
                     dataset->pyramid = std::move(result.pyramid);
                     dataset->processingHistory = std::move(processingHistory);
                     // The domain follows the last "DOMAIN: ..." history line
@@ -8647,6 +8733,40 @@ MainWindow::MainWindow() : QMainWindow() {
     connect(ebcdicHeaderAction_, &QAction::triggered, this, [this]() {
         if (!app_->loaded) return;
         if (!ebcdicHeaderWidget_) ebcdicHeaderWidget_ = new EbcdicHeaderWidget();
+#ifdef SEGY_HAVE_ZGY
+        if (app_->foreground->isZgy()) {
+            // No text header in ZGY: its geometry, as the file states it.
+            const segy::ZgyInfo& in = app_->foreground->zgy->info();
+            const char* domain = in.domain == segy::ZgyInfo::Domain::Time    ? "time"
+                                 : in.domain == segy::ZgyInfo::Domain::Depth ? "depth"
+                                                                             : "unknown (not stated in the file)";
+            QStringList lines;
+            lines << "Format        ZGY (no SEG-Y text or binary header)";
+            lines << QString("Dimensions    %1 x %2 x %3 (inline x crossline x samples)")
+                         .arg(in.inlines).arg(in.crosslines).arg(in.samples);
+            lines << QString("Inline        %1 - %2, step %3")
+                         .arg(in.inlineStart).arg(in.inlineStart + in.inlineStep * double(in.inlines - 1)).arg(in.inlineStep);
+            lines << QString("Crossline     %1 - %2, step %3")
+                         .arg(in.crosslineStart).arg(in.crosslineStart + in.crosslineStep * double(in.crosslines - 1))
+                         .arg(in.crosslineStep);
+            lines << QString("Vertical      %1, first sample %2, step %3 %4").arg(domain).arg(in.zStart).arg(in.zStep)
+                         .arg(QString::fromStdString(in.zUnit));
+            lines << QString("Samples       %1, stored range %2 .. %3, %4 resolution levels")
+                         .arg(QString::fromStdString(in.sampleType)).arg(in.rangeLow).arg(in.rangeHigh).arg(in.levels);
+            for (int c = 0; c < 4; ++c) {
+                lines << QString("Corner %1      X %2, Y %3").arg(c + 1)
+                             .arg(in.corners[size_t(c)][0], 0, 'f', 2).arg(in.corners[size_t(c)][1], 0, 'f', 2);
+            }
+            lines << "" << "Traces are shown in inline order: inline by inline, crossline within each.";
+            if (in.zStart != 0.0) lines << QString("Note: the first sample is at %1; TraceLab's axis starts at 0.").arg(in.zStart);
+            ebcdicHeaderWidget_->setHeaderText(lines.join('\n'));
+            ebcdicHeaderWidget_->setWindowTitle(QString("ZGY Information") + datasetTitleSuffix(*app_));
+            ebcdicHeaderWidget_->show();
+            ebcdicHeaderWidget_->raise();
+            ebcdicHeaderWidget_->activateWindow();
+            return;
+        }
+#endif
         std::string text = segy::decodeEbcdicText(app_->foreground->file.data());
         // NOT fromStdString/fromUtf8: decodeEbcdicText's lookup table maps
         // each EBCDIC byte to a Latin-1 code point (0-255, one byte in,
@@ -8666,6 +8786,10 @@ MainWindow::MainWindow() : QMainWindow() {
     binaryHeaderAction_->setToolTip("Binary header fields");
     connect(binaryHeaderAction_, &QAction::triggered, this, [this]() {
         if (!app_->loaded) return;
+        if (!hasSegyHeaders(*app_->foreground)) {
+            flashStatusMessage("Binary Header: SEG-Y only (Text Header shows the ZGY information)");
+            return;
+        }
         if (!binaryHeaderWidget_) binaryHeaderWidget_ = new BinaryHeaderWidget();
         binaryHeaderWidget_->setHeader(app_->foreground->file.data() + segy::kTextHeaderSize);
         binaryHeaderWidget_->setWindowTitle(QString("Binary Header") + datasetTitleSuffix(*app_));
@@ -10350,14 +10474,10 @@ void MainWindow::runCalculator(std::shared_ptr<Dataset> dsA, std::shared_ptr<Dat
                 [&](int64_t t, segy::WriteTrace& out) {
                     thread_local std::vector<float> samplesB;
                     samplesB.resize(size_t(samplesPerTrace));
-                    const uint8_t* traceA = dsA->file.data() + segy::kHeaderTotalSize + size_t(t) * dsA->traceStrideBytes;
-                    const uint8_t* traceB = dsB->file.data() + segy::kHeaderTotalSize + size_t(t) * dsB->traceStrideBytes;
-                    out.headerBytes.assign(traceA, traceA + segy::kTraceHeaderSize); // dataset A's own trace headers carry over
+                    outputTraceHeader(*dsA, t, out.headerBytes); // dataset A's own trace headers carry over
                     out.samples.resize(size_t(samplesPerTrace));
-                    segy::decodeSamples(traceA + segy::kTraceHeaderSize, out.samples.data(), size_t(samplesPerTrace),
-                                        dsA->binHeader.formatCode);
-                    segy::decodeSamples(traceB + segy::kTraceHeaderSize, samplesB.data(), size_t(samplesPerTrace),
-                                        dsB->binHeader.formatCode);
+                    readTraceSamples(*dsA, t, 0, samplesPerTrace, out.samples.data());
+                    readTraceSamples(*dsB, t, 0, samplesPerTrace, samplesB.data());
                     for (int s = 0; s < samplesPerTrace; ++s) {
                         out.samples[size_t(s)] = subtract ? out.samples[size_t(s)] - samplesB[size_t(s)]
                                                           : out.samples[size_t(s)] + samplesB[size_t(s)];
@@ -10463,11 +10583,9 @@ void MainWindow::runBandpass(AppState& source, const BandpassRequest& request, c
             *writeOk = streamTraces(
                 outPath, textHeader.toStdString(), outHeader, traceCount,
                 [&](int64_t t, segy::WriteTrace& out) {
-                    const uint8_t* traceBase = ds->file.data() + segy::kHeaderTotalSize + size_t(t) * ds->traceStrideBytes;
-                    out.headerBytes.assign(traceBase, traceBase + segy::kTraceHeaderSize);
+                    outputTraceHeader(*ds, t, out.headerBytes);
                     out.samples.resize(size_t(samplesPerTrace));
-                    segy::decodeSamples(traceBase + segy::kTraceHeaderSize, out.samples.data(), size_t(samplesPerTrace),
-                                        ds->binHeader.formatCode);
+                    readTraceSamples(*ds, t, 0, samplesPerTrace, out.samples.data());
                     const segy::LiveRange live = segy::liveRange(out.samples.data(), out.samples.size());
                     if (trapezoid) segy::ormsbyFilter(out.samples, sampleIntervalUs, ormsby);
                     else segy::sosFiltFilt(sos, out.samples, -1, padding);
@@ -10517,11 +10635,9 @@ void MainWindow::runSaveSegy(AppState& source, const QString& filePath) {
             *writeOk = streamTraces(
                 outPath, textHeader.toStdString(), outHeader, traceCount,
                 [&](int64_t t, segy::WriteTrace& out) {
-                    const uint8_t* traceBase = ds->file.data() + segy::kHeaderTotalSize + size_t(t) * ds->traceStrideBytes;
-                    out.headerBytes.assign(traceBase, traceBase + segy::kTraceHeaderSize);
+                    outputTraceHeader(*ds, t, out.headerBytes);
                     out.samples.resize(size_t(samplesPerTrace));
-                    segy::decodeSamples(traceBase + segy::kTraceHeaderSize, out.samples.data(), size_t(samplesPerTrace),
-                                        ds->binHeader.formatCode);
+                    readTraceSamples(*ds, t, 0, samplesPerTrace, out.samples.data());
                 },
                 backgroundTaskDone_, writeError.get());
         },
@@ -10619,10 +10735,8 @@ void MainWindow::computeAndShowOctaveBands(Panel* sourcePanel, int minFreqHz, in
             int sampleSize = segy::sampleFormatSizeBytes(ds->binHeader.formatCode);
             for (int i = 0; i < decodeCount; ++i) {
                 int64_t traceIdx = std::min<int64_t>(t0 + int64_t((double(i) + 0.5) * step), t1 - 1);
-                const uint8_t* traceBase = ds->file.data() + segy::kHeaderTotalSize + size_t(traceIdx) * ds->traceStrideBytes;
                 rawTraces[size_t(i)].resize(size_t(visibleSamples));
-                segy::decodeSamples(traceBase + segy::kTraceHeaderSize + size_t(s0) * size_t(sampleSize),
-                                    rawTraces[size_t(i)].data(), size_t(visibleSamples), ds->binHeader.formatCode);
+                readTraceSamples(*ds, traceIdx, s0, visibleSamples, rawTraces[size_t(i)].data());
             }
 
             result->bands.push_back({"Unfiltered", makeOctaveBandData(rawTraces, colorScale, colorScaleFlipped, reversePolarity)});
@@ -11082,17 +11196,13 @@ void MainWindow::openFkFilter() {
             backgroundTaskTotal_ = traceCount;
             segy::ThreadPool pool;
             const segy::FkFilterPlan plan = segy::makeFkFilterPlan(size_t(n), size_t(samplesPerTrace), intervalUs, p);
-            auto decode = [&](int64_t t, float* out) {
-                const uint8_t* base = ds->file.data() + segy::kHeaderTotalSize + size_t(t) * ds->traceStrideBytes;
-                segy::decodeSamples(base + segy::kTraceHeaderSize, out, size_t(samplesPerTrace), ds->binHeader.formatCode);
-            };
+            auto decode = [&](int64_t t, float* out) { readTraceSamples(*ds, t, 0, samplesPerTrace, out); };
             outcome->ok = segy::writeSegyFileChunked(
                 outPath, textHeader.toStdString(), ds->binHeader, traceCount,
                 [&](int64_t begin, int64_t end, std::vector<segy::WriteTrace>& chunk) {
                     for (int64_t t = begin; t < end; ++t) {
                         segy::WriteTrace& out = chunk[size_t(t - begin)];
-                        const uint8_t* base = ds->file.data() + segy::kHeaderTotalSize + size_t(t) * ds->traceStrideBytes;
-                        out.headerBytes.assign(base, base + segy::kTraceHeaderSize);
+                        outputTraceHeader(*ds, t, out.headerBytes);
                         out.samples.assign(size_t(samplesPerTrace), 0.0f);
                     }
                     // Panel p covers traces [(p - 1) hop, (p - 1) hop + n).
@@ -11197,11 +11307,9 @@ void MainWindow::runTraceTransform(Panel* panel, const QString& title, const QSt
             *writeOk = streamTraces(
                 outPath, textHeader.toStdString(), outHeader, traceCount,
                 [&](int64_t t, segy::WriteTrace& out) {
-                    const uint8_t* traceBase = ds->file.data() + segy::kHeaderTotalSize + size_t(t) * ds->traceStrideBytes;
-                    out.headerBytes.assign(traceBase, traceBase + segy::kTraceHeaderSize);
+                    outputTraceHeader(*ds, t, out.headerBytes);
                     out.samples.resize(size_t(samplesPerTrace));
-                    segy::decodeSamples(traceBase + segy::kTraceHeaderSize, out.samples.data(), size_t(samplesPerTrace),
-                                        ds->binHeader.formatCode);
+                    readTraceSamples(*ds, t, 0, samplesPerTrace, out.samples.data());
                     // Mutes (a water column, a top mute) stay as they were.
                     const segy::LiveRange live = segy::liveRange(out.samples.data(), out.samples.size());
                     transform(out.samples, intervalUs);
@@ -11418,19 +11526,14 @@ void MainWindow::toggleXf(Panel* panel, bool on) {
             // thread-safe), then the headers serially.
             std::vector<std::vector<float>> spectra = segy::computeXfAmplitudes(
                 [ds, samplesPerTrace, t0, stride](int64_t k, float* samples) {
-                    const uint8_t* traceBase =
-                        ds->file.data() + segy::kHeaderTotalSize + size_t(t0 + k * stride) * ds->traceStrideBytes;
-                    segy::decodeSamples(traceBase + segy::kTraceHeaderSize, samples, size_t(samplesPerTrace),
-                                        ds->binHeader.formatCode);
+                    readTraceSamples(*ds, t0 + k * stride, 0, samplesPerTrace, samples);
                 },
                 samplesPerTrace, 0, count, s0, s1, grid, [this](int64_t done) { backgroundTaskDone_ = done; });
             std::vector<segy::WriteTrace> traces(static_cast<size_t>(count));
             float maxAmp = 0.0f;
             for (int64_t i = 0; i < count; ++i) {
-                const uint8_t* traceBase =
-                    ds->file.data() + segy::kHeaderTotalSize + size_t(t0 + i * stride) * ds->traceStrideBytes;
                 segy::WriteTrace& out = traces[size_t(i)];
-                out.headerBytes.assign(traceBase, traceBase + segy::kTraceHeaderSize);
+                outputTraceHeader(*ds, t0 + i * stride, out.headerBytes);
                 // Trace header: no delay, the x-f sample count and interval
                 // (big-endian int16 at bytes 109, 115 and 117).
                 auto putInt16 = [&out](size_t offset, int value) {
@@ -11588,10 +11691,7 @@ void MainWindow::computeAndShowSignalNoise(Panel* sourcePanel) {
             backgroundTaskDone_ = 0;
             backgroundTaskTotal_ = 1;
             auto fetch = [ds, samplesPerTrace](int64_t traceIdx, float* out) {
-                const uint8_t* traceBase =
-                    ds->file.data() + segy::kHeaderTotalSize + size_t(traceIdx) * ds->traceStrideBytes;
-                segy::decodeSamples(traceBase + segy::kTraceHeaderSize, out, size_t(samplesPerTrace),
-                                    ds->binHeader.formatCode);
+                readTraceSamples(*ds, traceIdx, 0, samplesPerTrace, out);
             };
             *result = segy::computeSigcor(fetch, samplesPerTrace, t0, t1, s0, s1, intervalUs, params,
                                           [this](int done, int total) {
@@ -11996,8 +12096,7 @@ void MainWindow::computeAndShowPhaseEstimate(Panel* sourcePanel) {
                 std::vector<float> samples(size_t(ds->binHeader.samplesPerTrace));
                 for (size_t i = begin; i < end; ++i) {
                     const int64_t t = src.t0 + int64_t(i) * stride;
-                    const uint8_t* base = ds->file.data() + segy::kHeaderTotalSize + size_t(t) * ds->traceStrideBytes;
-                    segy::decodeSamples(base + segy::kTraceHeaderSize, samples.data(), samples.size(), ds->binHeader.formatCode);
+                    readTraceSamples(*ds, t, 0, int(samples.size()), samples.data());
                     std::vector<float> cut(samples.begin() + src.s0, samples.begin() + src.s1);
                     segy::addPhaseScanTrace(local, cut);
                 }
@@ -12075,8 +12174,7 @@ void MainWindow::computeAndShowFk(Panel* sourcePanel) {
             segy::ThreadPool headerPool;
             headerPool.parallelFor(size_t(n), 4096, [&](size_t begin, size_t end) {
             for (int64_t i = int64_t(begin); i < int64_t(end); ++i) {
-                const uint8_t* base = ds->file.data() + segy::kHeaderTotalSize + size_t(t0 + i) * ds->traceStrideBytes;
-                const segy::TraceHeader th = segy::parseTraceHeader(base);
+                const segy::TraceHeader th = traceHeaderOf(*ds, t0 + i);
                 ffid[size_t(i)] = th.fieldRecord;
                 cdp[size_t(i)] = th.cdp;
                 offset[size_t(i)] = th.offset;
@@ -12197,10 +12295,7 @@ void MainWindow::computeAndShowFk(Panel* sourcePanel) {
             }
 
             auto fetch = [ds, samplesPerTrace](int64_t traceIdx, float* samples) {
-                const uint8_t* traceBase =
-                    ds->file.data() + segy::kHeaderTotalSize + size_t(traceIdx) * ds->traceStrideBytes;
-                segy::decodeSamples(traceBase + segy::kTraceHeaderSize, samples, size_t(samplesPerTrace),
-                                    ds->binHeader.formatCode);
+                readTraceSamples(*ds, traceIdx, 0, samplesPerTrace, samples);
             };
             QString counts;
             if (mode == 3 || averageGathers) {
@@ -12550,6 +12645,10 @@ void MainWindow::openTraceInspector() {
         flashStatusMessage("No data selected");
         return;
     }
+    if (!hasSegyHeaders(*app_->foreground)) {
+        flashStatusMessage("Trace Inspector: SEG-Y only (a ZGY volume has no trace headers)");
+        return;
+    }
     if (!traceInspector_) traceInspector_ = new TraceInspectorWindow(this);
     if (traceInspector_->dataset() != app_->foreground.get()) {
         traceInspector_->setDataset(app_->foreground, datasetTitleSuffix(*app_));
@@ -12601,6 +12700,10 @@ std::vector<HeaderRangeRow> makeHeaderRangeRows() {
 void MainWindow::openTraceHeaderRanges() {
     if (!app_->loaded) {
         flashStatusMessage("No data selected");
+        return;
+    }
+    if (!hasSegyHeaders(*app_->foreground)) {
+        flashStatusMessage("Trace Header Ranges: SEG-Y only (a ZGY volume has no trace headers)");
         return;
     }
     // Every trace's header, scanned in the background: per field the byte
@@ -12849,12 +12952,9 @@ void MainWindow::runSubsetSort(Panel* panel, std::shared_ptr<Dataset> dataset, s
             outcome->ok = streamTraces(
                 outPath, textHeader.toStdString(), dataset->binHeader, int64_t(order.size()),
                 [&](int64_t i, segy::WriteTrace& out) {
-                    const uint8_t* traceBase =
-                        dataset->file.data() + segy::kHeaderTotalSize + size_t(order[size_t(i)]) * dataset->traceStrideBytes;
-                    out.headerBytes.assign(traceBase, traceBase + segy::kTraceHeaderSize);
+                    outputTraceHeader(*dataset, order[size_t(i)], out.headerBytes);
                     out.samples.resize(size_t(samplesPerTrace));
-                    segy::decodeSamples(traceBase + segy::kTraceHeaderSize, out.samples.data(), size_t(samplesPerTrace),
-                                        dataset->binHeader.formatCode);
+                    readTraceSamples(*dataset, order[size_t(i)], 0, samplesPerTrace, out.samples.data());
                 },
                 backgroundTaskDone_, &outcome->error);
         },
@@ -12874,9 +12974,7 @@ const QColor kHorizonColors[] = {tc(QColor(0xe8, 0x90, 0x5a)), QColor(0x19, 0x9e
 
 segy::HorizonTraceFetch fetchFor(const std::shared_ptr<Dataset>& ds) {
     return [ds](int64_t traceIdx, float* out) {
-        const uint8_t* traceBase = ds->file.data() + segy::kHeaderTotalSize + size_t(traceIdx) * ds->traceStrideBytes;
-        segy::decodeSamples(traceBase + segy::kTraceHeaderSize, out, size_t(ds->binHeader.samplesPerTrace),
-                            ds->binHeader.formatCode);
+        readTraceSamples(*ds, traceIdx, 0, ds->binHeader.samplesPerTrace, out);
     };
 }
 } // namespace
@@ -13005,9 +13103,14 @@ void MainWindow::exportHorizon(Panel* panel) {
     int64_t written = 0;
     for (int64_t t = 0; t < int64_t(hz->timeMs.size()); ++t) {
         if (!std::isfinite(hz->timeMs[size_t(t)])) continue;
-        const segy::TraceHeader th = segy::parseTraceHeader(ds->file.data() + segy::kHeaderTotalSize + size_t(t) * ds->traceStrideBytes);
-        out << (t + 1) << ',' << th.cdp << ',' << th.fieldRecord << ',' << th.offset << ','
-            << QString::number(hz->timeMs[size_t(t)], 'f', 2) << '\n';
+        const segy::TraceHeader th = traceHeaderOf(*ds, t);
+        if (ds->isZgy()) {
+            out << (t + 1) << ',' << th.inlineNumber << ',' << th.crosslineNumber << ','
+                << QString::number(hz->timeMs[size_t(t)], 'f', 2) << '\n';
+        } else {
+            out << (t + 1) << ',' << th.cdp << ',' << th.fieldRecord << ',' << th.offset << ','
+                << QString::number(hz->timeMs[size_t(t)], 'f', 2) << '\n';
+        }
         ++written;
     }
     flashStatusMessage(QString("%1 picks exported to %2").arg(written).arg(QFileInfo(path).fileName()));
@@ -13063,6 +13166,7 @@ namespace {
 // parallel (on a 6 GB file the serial read was an 18 s freeze), and kept
 // on the dataset.
 std::vector<double> headerTimesMs(Dataset& ds, int firstByte, int size, double msPerUnit) {
+    if (!hasSegyHeaders(ds)) return std::vector<double>(size_t(ds.traceCount), std::numeric_limits<double>::quiet_NaN());
     std::vector<int32_t>& raw = ds.headerFieldCache[{firstByte, size}];
     if (raw.size() != size_t(ds.traceCount)) {
         raw.resize(size_t(ds.traceCount));
@@ -13273,11 +13377,9 @@ void MainWindow::runFlatten(Panel* panel, std::vector<double> sourceMs, double r
             outcome->ok = streamTraces(
                 outPath, textHeader.toStdString(), ds->binHeader, ds->traceCount,
                 [&](int64_t t, segy::WriteTrace& out) {
-                    const uint8_t* traceBase = ds->file.data() + segy::kHeaderTotalSize + size_t(t) * ds->traceStrideBytes;
-                    out.headerBytes.assign(traceBase, traceBase + segy::kTraceHeaderSize);
+                    outputTraceHeader(*ds, t, out.headerBytes);
                     out.samples.resize(size_t(samplesPerTrace));
-                    segy::decodeSamples(traceBase + segy::kTraceHeaderSize, out.samples.data(), size_t(samplesPerTrace),
-                                        ds->binHeader.formatCode);
+                    readTraceSamples(*ds, t, 0, samplesPerTrace, out.samples.data());
                     segy::flattenTrace(out.samples, (*filled)[size_t(t)] / sampleMs, referenceMs / sampleMs);
                 },
                 backgroundTaskDone_, &outcome->error);
@@ -13319,6 +13421,10 @@ void MainWindow::runFlatten(Panel* panel, std::vector<double> sourceMs, double r
 }
 
 void MainWindow::writeHorizonToHeader(Panel* panel) {
+    if (panel->app.loaded && !hasSegyHeaders(*panel->app.foreground)) {
+        flashStatusMessage("Write Horizon to Header: SEG-Y only (a ZGY volume has no trace headers)");
+        return;
+    }
     Horizon* hz = activeHorizonFor(panel, false);
     if (!hz) {
         flashStatusMessage("No horizon to write");
@@ -13430,6 +13536,11 @@ void MainWindow::openTimeDepthConversion() {
         flashStatusMessage("No data selected");
         return;
     }
+    if (!hasSegyHeaders(*panel->app.foreground)) {
+        // The velocity is matched on CDP, which a ZGY volume doesn't have.
+        flashStatusMessage("Time-Depth Conversion: SEG-Y only for now (velocities are matched on CDP)");
+        return;
+    }
     if (panel->app.xf.active) {
         flashStatusMessage("Not available on an x-f display");
         return;
@@ -13527,8 +13638,7 @@ void MainWindow::openTimeDepthConversion() {
         segy::TimeDepthMap map;
         if (v->traceCount > 0 && count > 0) {
             std::vector<float> trace(static_cast<size_t>(count));
-            segy::decodeSamples(v->file.data() + segy::kHeaderTotalSize + segy::kTraceHeaderSize, trace.data(),
-                                size_t(count), v->binHeader.formatCode);
+            readTraceSamples(*v, 0, 0, count, trace.data());
             map = segy::buildTimeDepthMap(trace.data(), count, velocityInterval(*v, velocityDomain->currentIndex() == 1),
                                           velocityDomain->currentIndex() == 1,
                                           segy::VelocityType(typeCombo->currentData().toInt()), &error);
@@ -13580,8 +13690,7 @@ void MainWindow::openTimeDepthConversion() {
             const int vCount = velocity->binHeader.samplesPerTrace;
             std::vector<std::pair<int64_t, int64_t>> byCdp; // cdp, trace
             for (int64_t t = 0; t < velocity->traceCount; ++t) {
-                const uint8_t* base = velocity->file.data() + segy::kHeaderTotalSize + size_t(t) * velocity->traceStrideBytes;
-                byCdp.push_back({segy::parseTraceHeader(base).cdp, t});
+                byCdp.push_back({traceHeaderOf(*velocity, t).cdp, t});
             }
             std::stable_sort(byCdp.begin(), byCdp.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
             byCdp.erase(std::unique(byCdp.begin(), byCdp.end(), [](const auto& a, const auto& b) { return a.first == b.first; }),
@@ -13591,8 +13700,7 @@ void MainWindow::openTimeDepthConversion() {
             for (const auto& [cdp, t] : byCdp) {
                 cdps.push_back(cdp);
                 std::vector<float> v(static_cast<size_t>(vCount));
-                const uint8_t* base = velocity->file.data() + segy::kHeaderTotalSize + size_t(t) * velocity->traceStrideBytes;
-                segy::decodeSamples(base + segy::kTraceHeaderSize, v.data(), size_t(vCount), velocity->binHeader.formatCode);
+                readTraceSamples(*velocity, t, 0, vCount, v.data());
                 velocities.push_back(std::move(v));
             }
             if (velocities.empty() || vCount < 1) {
@@ -14001,10 +14109,7 @@ void MainWindow::runCorrelation(AutocorrelationDialog* dialog, std::shared_ptr<D
             const double step = double(t1 - t0) / double(decodeCount);
             std::vector<float> sa(static_cast<size_t>(visibleSamples)), sb(static_cast<size_t>(visibleSamples));
             auto decode = [visibleSamples, s0](const Dataset& ds, int64_t traceIdx, float* out) {
-                const int sampleSize = segy::sampleFormatSizeBytes(ds.binHeader.formatCode);
-                const uint8_t* traceBase = ds.file.data() + segy::kHeaderTotalSize + size_t(traceIdx) * ds.traceStrideBytes;
-                segy::decodeSamples(traceBase + segy::kTraceHeaderSize + size_t(s0) * size_t(sampleSize), out,
-                                    size_t(visibleSamples), ds.binHeader.formatCode);
+                readTraceSamples(ds, traceIdx, s0, visibleSamples, out);
             };
             for (int i = 0; i < decodeCount; ++i) {
                 const int64_t traceIdx = std::min<int64_t>(t0 + int64_t((double(i) + 0.5) * step), t1 - 1);
@@ -14314,6 +14419,13 @@ void MainWindow::openFileWithAnalysis() {
         if (chooser.exec() != QDialog::Accepted) return;
         const std::filesystem::path path = chooser.selectedPath();
         if (path.empty()) return;
+        if (segy::isZgyFile(path)) {
+            // A ZGY volume has no trace headers to map or select on: it
+            // opens directly, in inline order.
+            flashStatusMessage("ZGY: opened directly (no SEG-Y headers to analyse)");
+            canvas_->startLoading(path);
+            return;
+        }
         ImportDialog dialog(path, this);
         if (dialog.exec() != QDialog::Accepted) return;
         if (!chooser.keepPreviousClip()) setGainDb(0.0);
@@ -14451,10 +14563,7 @@ void MainWindow::openPrintDialog() {
         }
     }
     src.traceAxisName = identFieldLabel(field);
-    src.traceLabel = [ds, field](int64_t trace) {
-        const uint8_t* base = ds->file.data() + segy::kHeaderTotalSize + size_t(trace) * ds->traceStrideBytes;
-        return QString::number(identFieldValue(segy::parseTraceHeader(base), field));
-    };
+    src.traceLabel = [ds, field](int64_t trace) { return QString::number(identFieldValue(traceHeaderOf(*ds, trace), field)); };
     // Horizons of this dataset, at most ~4000 points each.
     for (const Horizon& hz : ds->horizons) {
         PrintSource::Line line;
@@ -14471,7 +14580,7 @@ void MainWindow::openPrintDialog() {
     if (app.display.processing.agcEnabled) src.history << "AGC (display)";
     src.datasetName = QString::fromStdString(ds->name);
     src.fileName = QString::fromStdString(ds->filePath.filename().string());
-    if (ds->file.size() >= segy::kTextHeaderSize) src.textHeader = segy::decodeEbcdicText(ds->file.data());
+    if (hasSegyHeaders(*ds) && ds->file.size() >= segy::kTextHeaderSize) src.textHeader = segy::decodeEbcdicText(ds->file.data());
     PrintDialog dialog(std::move(src), this);
     dialog.exec();
 }
@@ -14512,6 +14621,7 @@ void MainWindow::openAttributeFile() {
                 dataset->binHeader = result->binHeader;
                 dataset->traceCount = result->traceCount;
                 dataset->traceStrideBytes = result->traceStrideBytes;
+                dataset->zgy = result->zgy;
                 dataset->pyramid = std::move(result->pyramid);
                 dataset->attribute = attribute.toStdString();
                 const QString name = QString::fromStdString(dataset->name);

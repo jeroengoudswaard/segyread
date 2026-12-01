@@ -3,8 +3,10 @@
 // in inline order -- trace t is inline index t / crosslines, crossline
 // index t % crosslines -- so TraceLab shows it like an inline-sorted 3D
 // SEG-Y. Whole inlines, crosslines, slices and subvolumes come straight
-// from OpenZGY. Samples are read as 64^3 bricks through a small LRU cache
-// (a byte budget, not the cube), at the resolution level asked for.
+// from OpenZGY. Trace samples are read as brick columns -- 64 inlines x 64
+// crosslines x every sample, one OpenZGY call (which decompresses in
+// parallel) -- through a small LRU cache with a byte budget, never the
+// cube, at the resolution level asked for.
 // Qt-free; tested in segytest (testZgyVolume) on cubes it writes itself.
 #pragma once
 #include "segy_tracesource.h"
@@ -65,23 +67,26 @@ public:
     bool readSubvolume(const std::array<int64_t, 3>& start, const std::array<int64_t, 3>& size, float* out,
                        std::string* error) const;
 
-    // Brick-cache budget in bytes (default 1 GiB); bricks read so far.
+    // Cache budget in bytes (default 1 GiB, at least 8 columns); brick
+    // columns read so far.
     void setCacheBudget(size_t bytes);
     int64_t bricksRead() const;
 
 private:
     ZgyVolume() = default;
-    struct Brick {
-        std::vector<float> data; // 64^3, inline slowest, vertical fastest
+    struct Column {
+        std::vector<float> data; // 64 x 64 x samples (padded to 64), vertical fastest
+        int64_t samples = 0;     // per trace in `data`
     };
-    std::shared_ptr<const Brick> brick(int lod, int64_t bi, int64_t bj, int64_t bk) const;
+    std::shared_ptr<const Column> column(int lod, int64_t bi, int64_t bj) const;
 
     std::shared_ptr<OpenZGY::IZgyReader> reader_;
     ZgyInfo info_;
     mutable std::mutex mutex_;
-    using Key = std::array<int64_t, 4>; // lod, bi, bj, bk
+    using Key = std::array<int64_t, 3>; // lod, bi, bj
     mutable std::list<Key> lru_;        // most recent first
-    mutable std::map<Key, std::pair<std::shared_ptr<const Brick>, std::list<Key>::iterator>> cache_;
+    mutable std::map<Key, std::pair<std::shared_ptr<const Column>, std::list<Key>::iterator>> cache_;
+    mutable size_t cachedBytes_ = 0;
     size_t budget_ = size_t(1) << 30;
     mutable int64_t bricksRead_ = 0;
 };

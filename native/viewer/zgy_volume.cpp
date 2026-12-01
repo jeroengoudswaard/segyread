@@ -11,7 +11,6 @@ namespace segy {
 
 namespace {
 constexpr int64_t kBrick = 64;
-constexpr size_t kBrickFloats = size_t(kBrick * kBrick * kBrick);
 
 int64_t sizeAtLod(int64_t n, int lod) { return (n + (int64_t(1) << lod) - 1) >> lod; }
 } // namespace
@@ -79,7 +78,7 @@ void ZgyVolume::worldXY(int64_t i, int64_t j, double* x, double* y) const {
 
 void ZgyVolume::setCacheBudget(size_t bytes) {
     std::lock_guard<std::mutex> lock(mutex_);
-    budget_ = std::max(bytes, kBrickFloats * sizeof(float) * 8);
+    budget_ = bytes;
 }
 
 int64_t ZgyVolume::bricksRead() const {
@@ -87,8 +86,8 @@ int64_t ZgyVolume::bricksRead() const {
     return bricksRead_;
 }
 
-std::shared_ptr<const ZgyVolume::Brick> ZgyVolume::brick(int lod, int64_t bi, int64_t bj, int64_t bk) const {
-    const Key key{lod, bi, bj, bk};
+std::shared_ptr<const ZgyVolume::Column> ZgyVolume::column(int lod, int64_t bi, int64_t bj) const {
+    const Key key{lod, bi, bj};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = cache_.find(key);
@@ -98,21 +97,30 @@ std::shared_ptr<const ZgyVolume::Brick> ZgyVolume::brick(int lod, int64_t bi, in
         }
     }
     // Read outside the lock: other threads keep using the cache meanwhile
-    // (two threads may read the same brick once; harmless).
-    auto b = std::make_shared<Brick>();
-    b->data.assign(kBrickFloats, 0.0f);
-    reader_->read({bi * kBrick, bj * kBrick, bk * kBrick}, {kBrick, kBrick, kBrick}, b->data.data(), lod);
+    // (two threads may read the same column once; harmless). The size may
+    // run into the padding up to the next brick: OpenZGY allows that.
+    auto c = std::make_shared<Column>();
+    const int64_t nk = sizeAtLod(info_.samples, lod);
+    c->samples = (nk + kBrick - 1) / kBrick * kBrick;
+    c->data.assign(size_t(kBrick * kBrick * c->samples), 0.0f);
+    reader_->read({bi * kBrick, bj * kBrick, 0}, {kBrick, kBrick, c->samples}, c->data.data(), lod);
+    const size_t bytes = c->data.size() * sizeof(float);
     std::lock_guard<std::mutex> lock(mutex_);
     ++bricksRead_;
     auto it = cache_.find(key);
     if (it != cache_.end()) return it->second.first;
     lru_.push_front(key);
-    cache_.emplace(key, std::make_pair(b, lru_.begin()));
-    while (cache_.size() * kBrickFloats * sizeof(float) > budget_ && lru_.size() > 1) {
-        cache_.erase(lru_.back());
+    cache_.emplace(key, std::make_pair(c, lru_.begin()));
+    cachedBytes_ += bytes;
+    // At least 8 columns stay, whatever the budget (enough for the workers
+    // of a pyramid build walking columns in order).
+    while (cachedBytes_ > budget_ && cache_.size() > 8) {
+        auto victim = cache_.find(lru_.back());
+        cachedBytes_ -= victim->second.first->data.size() * sizeof(float);
+        cache_.erase(victim);
         lru_.pop_back();
     }
-    return b;
+    return c;
 }
 
 void ZgyVolume::read(int64_t trace, int s0, int count, float* out, int lod) const {
@@ -125,22 +133,11 @@ void ZgyVolume::read(int64_t trace, int s0, int count, float* out, int lod) cons
     const int L = std::clamp(lod, 0, info_.levels - 1);
     const int64_t il = (trace / nj) >> L, xl = (trace % nj) >> L;
     const int64_t nkL = sizeAtLod(info_.samples, L);
-    const int64_t bi = il / kBrick, bj = xl / kBrick;
-    const size_t inBrick = size_t(((il % kBrick) * kBrick + (xl % kBrick)) * kBrick);
-    std::shared_ptr<const Brick> current;
-    int64_t currentBk = -1;
+    const std::shared_ptr<const Column> c = column(L, il / kBrick, xl / kBrick);
+    const float* t = c->data.data() + size_t(((il % kBrick) * kBrick + (xl % kBrick)) * c->samples);
     for (int s = 0; s < count; ++s) {
         const int64_t k = std::min<int64_t>(int64_t(s0 + s) >> L, nkL - 1);
-        if (k < 0) {
-            out[s] = 0.0f;
-            continue;
-        }
-        const int64_t bk = k / kBrick;
-        if (bk != currentBk) {
-            current = brick(L, bi, bj, bk);
-            currentBk = bk;
-        }
-        out[s] = current->data[inBrick + size_t(k % kBrick)];
+        out[s] = k < 0 ? 0.0f : t[k];
     }
 }
 

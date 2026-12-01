@@ -63,6 +63,8 @@ TraceHeader parseTraceHeader(const uint8_t* t) {
     h.coordinateScalar   = readI16BE(t + 70); // bytes 71-72
     h.cdpX               = readI32BE(t + 180); // bytes 181-184
     h.cdpY               = readI32BE(t + 184); // bytes 185-188
+    h.inlineNumber       = readI32BE(t + 188); // bytes 189-192
+    h.crosslineNumber    = readI32BE(t + 192); // bytes 193-196
     return h;
 }
 

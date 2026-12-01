@@ -4,6 +4,9 @@
 #include "colormap.h"
 #include "renderer.h"
 #include "theme.h"
+#ifdef SEGY_HAVE_ZGY
+#include "zgy_volume.h"
+#endif
 
 #include <QApplication>
 #include <QButtonGroup>
@@ -89,6 +92,9 @@ QImage renderPrintSeismic(const PrintSource& s, int width, int height) {
     ctx.traceCount = s.dataset->traceCount;
     ctx.traceStrideBytes = s.dataset->traceStrideBytes;
     ctx.pool = &pool;
+#ifdef SEGY_HAVE_ZGY
+    ctx.source = s.dataset->zgy.get(); // a ZGY volume: samples come from it
+#endif
     std::vector<uint32_t> px(size_t(width) * size_t(height), 0xFFFFFFu);
     const segy::DisplaySettings& d = s.display;
     segy::renderFrame(ctx, s.view, px.data(), width, height, d.gainDb, d.colorScale, d.manualClip, d.reversePolarity,

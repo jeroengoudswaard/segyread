@@ -5,6 +5,7 @@
 // (PostMessage on Windows; a self-pipe + XSendEvent wakeup on X11).
 #pragma once
 #include <filesystem>
+#include <memory>
 #include <string>
 #include "segy_format.h"
 #include "segy_pyramid.h"
@@ -12,6 +13,8 @@
 #include "threadpool.h"
 
 namespace segy {
+
+class ZgyVolume;
 
 struct LoadResult {
     bool ok = false;
@@ -23,9 +26,17 @@ struct LoadResult {
     int64_t traceCount = 0;
     size_t traceStrideBytes = 0;
     Pyramid pyramid;
+    // A ZGY volume (the file is not mapped; samples come from here). Its
+    // binHeader holds TraceLab's own geometry -- samples, interval in us
+    // (ms) or mm (m), float -- not a header read from the file.
+    std::shared_ptr<ZgyVolume> zgy;
 };
 
-// Opens and validates `path`, then builds its pyramid using `pool`.
+// True when the file starts with ZGY's signature ("VBS\0" or "VCS\0").
+bool isZgyFile(const std::filesystem::path& path);
+
+// Opens and validates `path` (SEG-Y, or ZGY recognised by its signature),
+// then builds its pyramid using `pool`.
 // `onProgress(done, total)` may be called from multiple pool worker threads
 // concurrently (it's fed straight from buildPyramid's own progress
 // callback) -- must be thread-safe.

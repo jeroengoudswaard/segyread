@@ -30,14 +30,32 @@ PyramidLevel buildFinestLevel(const BuildParams& p, ThreadPool& pool, const Prog
 
     std::atomic<int64_t> doneBlocks{0};
 
-    pool.parallelFor(size_t(level.traceBlocks), 1, [&](size_t tbBegin, size_t tbEnd) {
+    // Brick-column order for a bricked source (see BuildParams::gridBrick):
+    // all trace blocks of one 64 x 64 column of traces, inline by inline,
+    // before the next column. The pool splits this list into contiguous
+    // parts, so each worker needs only its current column's bricks.
+    std::vector<int32_t> order;
+    if (p.source && p.gridCrosslines > 0 && p.gridBrick > 0) {
+        const int64_t nj = p.gridCrosslines, B = p.gridBrick, columns = ceilDiv(nj, B);
+        std::vector<std::pair<int64_t, int32_t>> keyed(size_t(level.traceBlocks));
+        for (int32_t tb = 0; tb < level.traceBlocks; ++tb) {
+            const int64_t t = int64_t(tb) * p.blockFactor, il = t / nj, xl = t % nj;
+            keyed[size_t(tb)] = {((il / B) * columns + xl / B) * (B * nj) + (il % B) * nj + xl, tb};
+        }
+        std::sort(keyed.begin(), keyed.end());
+        order.resize(keyed.size());
+        for (size_t i = 0; i < keyed.size(); ++i) order[i] = keyed[i].second;
+    }
+
+    pool.parallelFor(size_t(level.traceBlocks), 1, [&](size_t ordBegin, size_t ordEnd) {
         std::vector<float> traceBuf(size_t(p.samplesPerTrace));
         std::vector<double> sumAcc(size_t(level.sampleBlocks));
         std::vector<float> minAcc(size_t(level.sampleBlocks));
         std::vector<float> maxAcc(size_t(level.sampleBlocks));
         std::vector<int32_t> cntAcc(size_t(level.sampleBlocks));
 
-        for (size_t tb = tbBegin; tb < tbEnd; ++tb) {
+        for (size_t ord = ordBegin; ord < ordEnd; ++ord) {
+            const size_t tb = order.empty() ? ord : size_t(order[ord]);
             int64_t traceStart = int64_t(tb) * p.blockFactor;
             int64_t traceEnd = std::min<int64_t>(p.traceCount, traceStart + p.blockFactor);
 

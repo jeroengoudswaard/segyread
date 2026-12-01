@@ -87,6 +87,10 @@ class QToolBar;
 class QAbstractSpinBox;
 class QScrollBar;
 
+namespace segy {
+class ZgyVolume;
+}
+
 namespace segyqt {
 
 // Opt-in profiling (see native/README.md, "Profiling"): with the
@@ -161,8 +165,8 @@ struct WigglePresentationSettings {
 // like DisplaySettings, and deliberately NOT persisted (confirmed with
 // the user: idents reset to all-off every session, unlike Preferences
 // below).
-enum class IdentField { TraceSequenceLine, TraceSequenceFile, FieldRecord, TraceNumber, Cdp, Offset, X, Y };
-constexpr int kIdentFieldCount = 8;
+enum class IdentField { TraceSequenceLine, TraceSequenceFile, FieldRecord, TraceNumber, Cdp, Offset, X, Y, Inline, Crossline };
+constexpr int kIdentFieldCount = 10;
 struct IdentSettings {
     // Index = IdentField, in its declaration order -- fixed, so toggling
     // one field on/off never reshuffles the other enabled rows' paint
@@ -240,6 +244,11 @@ struct Horizon {
 };
 
 struct Dataset {
+    // A ZGY volume (COPILOT 72): samples and geometry come from here, the
+    // file is not mapped and there are no SEG-Y headers (see
+    // hasSegyHeaders / traceHeaderOf in viewer_qt.cpp).
+    std::shared_ptr<segy::ZgyVolume> zgy;
+    bool isZgy() const { return zgy != nullptr; }
     std::string name; // display name -- filePath.stem(), shown in the Foreground/Background boxes and pool dialog
     // File > Dataset Manager's Show tick: listed in the Foreground/Background
     // picker. Unticking a displayed dataset empties its panel.

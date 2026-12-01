@@ -3509,6 +3509,54 @@ gain and AGC).
   f-k path matches the direct one (< 1e-4), mutes, robust clip in the
   wiggle test.
 
+### ZGY, stages 3-5: open, display, analyses (2026-12-01, COPILOT 72)
+
+- **Open** (File > Open, the command line, Open with Analysis, Open
+  Velocity or Attribute): a file starting with ZGY's signature ("VBS ",
+  `segy::isZgyFile`) loads through `loadZgyFile`, whatever its extension;
+  the open dialog's filter also lists `*.zgy`. Open with Analysis opens a
+  ZGY directly (there are no SEG-Y headers to map or select).
+- **All traces in inline order**, like an inline-sorted 3D SEG-Y (the
+  user's choice): trace t = inline index x crosslines + crossline index.
+  `Dataset::zgy` holds the volume; the file is not mapped. The dataset's
+  `binHeader` is TraceLab's own geometry (samples; interval in us for ms,
+  in mm for m; float), not a header read from the file. More than 32767
+  samples, or a step TraceLab can't show, is refused with a message.
+- **Overview pyramid** read in brick-column order (`BuildParams::
+  gridCrosslines/gridBrick`), each column once: 9.2 s for the 400 x 1500 x
+  2501 cube with ZFP (0.8 GB), 15.6 s uncompressed (6.9 GB); SEG-Y of the
+  same data ~5 s. Samples are cached as brick columns (64 x 64 x all
+  samples, one OpenZGY call each, decompressed in parallel): reading
+  single 64^3 bricks took 39-41 s, OpenZGY serialising the calls.
+  Working set while loading ~2.6 GB (cache 1 GiB plus OpenZGY's buffers),
+  far below the cube.
+- **Headers:** `readTraceSamples`, `traceHeaderOf` and `outputTraceHeader`
+  replace the 35 direct SEG-Y reads in viewer_qt.cpp. For ZGY a trace has
+  only what the volume states: sequence number, inline, crossline, world
+  X/Y (from the corners) -- every other header value is 0, never invented.
+  `TraceHeader` gained `inlineNumber`/`crosslineNumber` (bytes 189/193),
+  and the ident rows offer Inline and Crossline (default for ZGY; for
+  SEG-Y among the automatic rows when they change, at most 4 rows).
+- **SEG-Y only** (with a status message for ZGY): Trace Inspector, Trace
+  Header Ranges (and its select/sort), Binary Header, Write Horizon to
+  Header, flatten on a header ident, Time-Depth Conversion (velocities
+  are matched on CDP). Text Header shows the ZGY's information instead:
+  dimensions, inline/crossline ranges and steps, vertical domain/start/
+  step/unit, sample type, range, levels, corners, and a note when the
+  first sample is not 0 (TraceLab's axis still starts at 0).
+- **Results are SEG-Y** (the user's choice): processing a ZGY writes a
+  float32 SEG-Y with TraceLab's own trace headers -- sequence numbers,
+  inline/crossline at 189/193, CDP X/Y at 181/185 with scalar -100,
+  samples and interval -- the same as Save As SEG-Y.
+- Display, wiggles, print, spectrum, histogram, autocorrelation,
+  cross-correlation, octave bands, Signal/Noise, f-k (sliding panels:
+  no FFID/CDP gathers), phase estimate, x-f and all processing read
+  through the helpers. Checked by screenshot on pyzgy's 5 x 5 x 50 cube
+  (spectrum, autocorrelation, Signal/Noise, envelope written as SEG-Y)
+  and the 400 x 1500 cube (display 19 ms a frame once cached).
+- The scale bar of a ZGY shows only while the view stays within one
+  inline (across inlines a screen width is no distance).
+
 ### ZGY, stage 2: the ZGY data source (2026-12-01, COPILOT 72)
 
 - **`segy::TraceSource`** (`include/segy_tracesource.h`): samples of
