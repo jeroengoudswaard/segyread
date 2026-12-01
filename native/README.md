@@ -2029,10 +2029,10 @@ Takeaways:
 ## Correctness test harness (`segytest`)
 
 Self-contained (no external test framework, matching the "standalone,
-portable" brief); exit code is the failure count. Current status: **87,685
-checks, 0 failures — identically on MSVC/Windows and GCC 13.3/Linux**,
-including the AVX2-vs-scalar bit-exactness check on both compilers'
-codegen. Coverage:
+portable" brief); exit code is the failure count. Latest CI status:
+**88,501 checks, 0 failures on MSVC/Windows (2026-12-01)**. The last
+recorded GCC 13.3/Linux run passed 87,685 checks before the ZGY work.
+Coverage:
 
 - IBM-float conversion against hand-derived known values, plus a 20,000-case
   encode-then-decode round trip via an independently-written reference
