@@ -2766,8 +2766,9 @@ plain DFT) and checks pairs, lags, statuses and spectra against it.
 - **Tests:**
   - the Kaiser window (ends 1/I0(5), symmetric, β 0 is flat);
   - the IRANSK draws (range 1..5, uniform, seeded);
-  - computeSigcor against the transliterated MATLAB on four synthetics:
-    defaults with a mix of accepted and below-CCMIN pairs, no DC/RMS,
+  - computeSigcor against the transliterated MATLAB: default noisy data,
+    deterministic alternating-polarity impulses to cover accepted and
+    below-CCMIN pairs across standard-library implementations, no DC/RMS,
     adjacent traces with lags near the limit, and a steep dip. Pairs,
     statuses, lags and correlations are exact, and spectra agree within
     1e-10 of the peak;

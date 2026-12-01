@@ -1696,8 +1696,23 @@ void testSigcorAgainstReference() {
     };
     segy::SigcorParams p; // the reference defaults: NSKIP 3, IRANSK 2, CCMIN 0.65, SHMAX 20 ms, beta 5
     SigcorSynthetic noisy = makeSigcorSynthetic(traces, samples, dt, 30.0, 0.4, 1.0, 0.75, 41);
-    SigcorReference ref = check(noisy, p, 100, 299, "defaults");
-    CHECK(ref.accepted > 10 && countStatus(ref, segy::SigcorPairStatus::LowCorrelation) > 10); // both paths covered
+    check(noisy, p, 100, 299, "defaults");
+    // Use an impulse rather than std::normal_distribution to cover both
+    // statuses deterministically across standard-library implementations.
+    SigcorSynthetic mixedPolarity;
+    mixedPolarity.traces = traces;
+    mixedPolarity.samples = samples;
+    mixedPolarity.data.assign(size_t(traces), std::vector<float>(size_t(samples), 0.0f));
+    for (int tr = 0; tr < traces; ++tr) mixedPolarity.data[size_t(tr)][200] = tr % 2 == 0 ? 1.0f : -1.0f;
+    p.removeDc = false;
+    p.nskip = 1;
+    p.iransk = 0;
+    SigcorReference ref = check(mixedPolarity, p, 100, 299, "alternating polarity, accepted");
+    CHECK(ref.accepted == traces - 2);
+    p.nskip = 2;
+    ref = check(mixedPolarity, p, 100, 299, "alternating polarity, low correlation");
+    CHECK(ref.accepted == 0 && countStatus(ref, segy::SigcorPairStatus::LowCorrelation) == traces - 3);
+    p = segy::SigcorParams{};
     p.removeDc = false;
     p.normalise = false;
     p.ccmin = 0.3;
