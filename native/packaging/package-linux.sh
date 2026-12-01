@@ -26,7 +26,7 @@ done
 collect() {
     ldd "$1" | awk '/=> \//{print $3}' | while read -r lib; do
         case "$(basename "$lib")" in
-            libQt5*|libicu*|libdouble-conversion*|libpcre2-16*|libmd4c*|libb2*|libxkbcommon*|libgraphite2*|libharfbuzz*|libpng16*|libzstd*)
+            libQt5*|libicu*|libdouble-conversion*|libpcre2-16*|libmd4c*|libb2*|libxkbcommon*|libgraphite2*|libharfbuzz*|libpng16*|libzstd*|libgomp*)
                 [ -f "$PKG/lib/$(basename "$lib")" ] || cp -L "$lib" "$PKG/lib/" ;;
         esac
     done

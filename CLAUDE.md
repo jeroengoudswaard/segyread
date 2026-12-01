@@ -104,7 +104,8 @@ vcpkg's Qt has no `windeployqt`. A working portable folder is: `TraceLab.exe`
 `platforms/qwindows.dll` + `styles/qmodernwindowsstyle.dll` (from
 `vcpkg/installed/x64-windows/Qt6/plugins/styles`, needed for Windows Grey) +
 the MSVC runtime DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`,
-`msvcp140*.dll` from `VC/Redist/MSVC/<ver>/x64/Microsoft.VC145.CRT`) +
+`msvcp140*.dll` from `VC/Redist/MSVC/<ver>/x64/Microsoft.VC145.CRT`, and
+`vcomp140.dll` from `Microsoft.VC145.OpenMP` -- OpenZGY uses OpenMP) +
 `native/packaging/README-windows.txt` as `README.txt`. Zip it as
 `Shockwave-TraceLab-windows-x64.zip`. Don't commit the zip.
 
