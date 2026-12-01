@@ -3509,6 +3509,36 @@ gain and AGC).
   f-k path matches the direct one (< 1e-4), mutes, robust clip in the
   wiggle test.
 
+### ZGY, stage 2: the ZGY data source (2026-12-01, COPILOT 72)
+
+- **`segy::TraceSource`** (`include/segy_tracesource.h`): samples of
+  trace t, [s0, s0 + count), as float, thread-safe, with a resolution-level
+  hint. The renderer, wiggles, analyses (`decodeTraceRange`) and the
+  pyramid builder read through it when their `RenderContext`/`BuildParams`
+  carries one; SEG-Y keeps its direct mapped-file path (no change, no
+  cost). `preferredLod(tracesPerPixel, samplesPerPixel)`: a zoomed-out
+  view reads a coarser level, never blurrier than the screen (vertical
+  limit 2 samples per level step).
+- **`segy::ZgyVolume`** (`viewer/zgy_volume.{h,cpp}`): opens with OpenZGY
+  and keeps the geometry as stored -- array sizes, inline/crossline
+  numbers of index 0 and their steps (index and annotation kept apart),
+  vertical start/step/unit/domain (Unknown stays unknown), sample type,
+  data range, world corners (`worldXY` per index), number of levels. As a
+  TraceSource its traces are in inline order (t = inline index x
+  crosslines + crossline index). Samples come as 64^3 bricks through an
+  LRU cache with a byte budget (1 GiB, `setCacheBudget`), never the cube;
+  whole inlines, crosslines, slices and subvolumes straight from OpenZGY
+  with range checks and messages ("Unable to open ZGY file ... OpenZGY
+  reported: ...", "Out of range inline request").
+- OpenZGY's objects are linked into each program (`segy_link_zgy`), not
+  into `segyviewercore`, so its self-registering back ends survive.
+- **Tests** (`testZgyVolume`, 26 checks): a 70 x 90 x 100 cube written by
+  the test with value 10000 i + 100 j + k: sizes, inline 100 step 2 and
+  crossline 500 step 1, time in ms, corners; first/centre/last traces and
+  a read across the 64-sample brick edge; inline, crossline and slice
+  orientation and values; out-of-range inline/crossline/slice and trace;
+  a coarser level; a tiny cache; a missing and a junk file.
+
 ### ZGY, stage 1: the OpenZGY dependency (2026-11-30, COPILOT 72)
 
 Brief: the user's `copilot_zgy_md.docx` (read ZGY natively and lazily, no

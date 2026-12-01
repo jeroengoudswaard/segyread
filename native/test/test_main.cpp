@@ -25,6 +25,10 @@
 #include "renderer.h"
 #include "header_fields.h"
 #include "print_layout.h"
+#ifdef SEGY_HAVE_ZGY
+#include "api.h"
+#include "zgy_volume.h"
+#endif
 #include "chrome.h"
 #include "axis_ticks.h"
 #include "colormap.h"
@@ -2782,6 +2786,103 @@ static void testPrintLayout() {
     CHECK(f.client.empty() && f.line.empty());
 }
 
+#ifdef SEGY_HAVE_ZGY
+// ZGY volume (zgy_volume.h): a cube written here with OpenZGY, 70 x 90 x
+// 100 (crossing the 64-sample bricks), value 10000 i + 100 j + k at index
+// (i, j, k); inline numbers 100, 102, ..., crosslines 500, 501, ...
+static void testZgyVolume() {
+    const int64_t ni = 70, nj = 90, nk = 100;
+    auto value = [](int64_t i, int64_t j, int64_t k) { return float(10000 * i + 100 * j + k); };
+    const std::string path = (std::filesystem::temp_directory_path() / "segytest_cube.zgy").string();
+    {
+        OpenZGY::ZgyWriterArgs args;
+        args.filename(path)
+            .size(ni, nj, nk)
+            .datatype(OpenZGY::SampleDataType::float32)
+            .ilstart(100).ilinc(2).xlstart(500).xlinc(1)
+            .zstart(0).zinc(4)
+            .zunit(OpenZGY::UnitDimension::time, "ms", 0.001)
+            .corners({{{1000.0, 2000.0}, {1000.0 + 25.0 * (ni - 1), 2000.0}, {1000.0, 2000.0 + 12.5 * (nj - 1)},
+                       {1000.0 + 25.0 * (ni - 1), 2000.0 + 12.5 * (nj - 1)}}});
+        auto w = OpenZGY::IZgyWriter::open(args);
+        std::vector<float> all(static_cast<size_t>(ni * nj * nk));
+        for (int64_t i = 0; i < ni; ++i)
+            for (int64_t j = 0; j < nj; ++j)
+                for (int64_t k = 0; k < nk; ++k) all[size_t((i * nj + j) * nk + k)] = value(i, j, k);
+        w->write({0, 0, 0}, {ni, nj, nk}, all.data());
+        w->finalize();
+        w->close();
+    }
+    std::string err;
+    auto v = segy::ZgyVolume::open(path, &err);
+    CHECK(v != nullptr);
+    if (!v) return;
+    const segy::ZgyInfo& in = v->info();
+    CHECK(in.inlines == ni && in.crosslines == nj && in.samples == nk);
+    CHECK(v->traceCount() == ni * nj && v->samplesPerTrace() == int(nk));
+    CHECK_NEAR(v->inlineNumber(3), 106.0, 1e-9);
+    CHECK_NEAR(v->crosslineNumber(5), 505.0, 1e-9);
+    CHECK(in.domain == segy::ZgyInfo::Domain::Time && in.zUnit == "ms");
+    CHECK_NEAR(in.zStep, 4.0, 1e-9);
+    CHECK(in.sampleType == "float32" && in.levels > 1);
+    double x = 0, y = 0;
+    v->worldXY(ni - 1, nj - 1, &x, &y);
+    CHECK_NEAR(x, 1000.0 + 25.0 * (ni - 1), 1e-6);
+    CHECK_NEAR(y, 2000.0 + 12.5 * (nj - 1), 1e-6);
+
+    // Traces in inline order: first, centre, last, and a part of one.
+    std::vector<float> tr(static_cast<size_t>(nk));
+    bool ok = true;
+    for (int64_t t : {int64_t(0), (ni / 2) * nj + nj / 2, ni * nj - 1}) {
+        v->read(t, 0, int(nk), tr.data());
+        for (int64_t k = 0; k < nk; ++k) ok = ok && tr[size_t(k)] == value(t / nj, t % nj, k);
+    }
+    CHECK(ok);
+    v->read(65 * nj + 70, 60, 10, tr.data()); // across the brick edge at 64
+    ok = true;
+    for (int k = 0; k < 10; ++k) ok = ok && tr[size_t(k)] == value(65, 70, 60 + k);
+    CHECK(ok);
+
+    // Sections: orientation and values.
+    std::vector<float> sec;
+    CHECK(v->readInline(65, sec, &err) && sec.size() == size_t(nj * nk));
+    CHECK(sec[size_t(70 * nk + 3)] == value(65, 70, 3));
+    CHECK(v->readCrossline(80, sec, &err) && sec.size() == size_t(ni * nk));
+    CHECK(sec[size_t(66 * nk + 99)] == value(66, 80, 99));
+    CHECK(v->readSlice(70, sec, &err) && sec.size() == size_t(ni * nj));
+    CHECK(sec[size_t(69 * nj + 89)] == value(69, 89, 70));
+
+    // Bounds: controlled errors, no data.
+    CHECK(!v->readInline(ni, sec, &err) && !err.empty());
+    CHECK(!v->readCrossline(-1, sec, &err));
+    CHECK(!v->readSlice(nk, sec, &err));
+    v->read(ni * nj, 0, int(nk), tr.data());
+    CHECK(tr[0] == 0.0f && tr[size_t(nk - 1)] == 0.0f);
+
+    // A coarser level: every sample filled, within the data's range.
+    v->read(10 * nj + 10, 0, int(nk), tr.data(), 1);
+    ok = true;
+    for (float s : tr) ok = ok && s >= 0.0f && s <= value(ni - 1, nj - 1, nk - 1);
+    CHECK(ok);
+
+    // A tiny cache still reads correctly (bricks are re-read).
+    v->setCacheBudget(1);
+    v->read(0, 0, int(nk), tr.data());
+    CHECK(tr[size_t(nk - 1)] == value(0, 0, nk - 1));
+
+    // Errors that reach the UI as messages.
+    CHECK(segy::ZgyVolume::open(path + ".missing", &err) == nullptr && err.find("Unable to open ZGY file") != std::string::npos);
+    const std::string junk = (std::filesystem::temp_directory_path() / "segytest_junk.zgy").string();
+    {
+        std::ofstream(junk) << "not a zgy file";
+    }
+    CHECK(segy::ZgyVolume::open(junk, &err) == nullptr);
+    v.reset();
+    std::filesystem::remove(path);
+    std::filesystem::remove(junk);
+}
+#endif
+
 int main() {
     std::printf("SEG-Y native rewrite -- test harness\n");
     std::printf("AVX2 available: %s\n\n", segy::cpuSupportsAvx2() ? "yes" : "no");
@@ -2792,6 +2893,9 @@ int main() {
     testHeaderParsing();
     testHeaderFields();
     testPrintLayout();
+#ifdef SEGY_HAVE_ZGY
+    testZgyVolume();
+#endif
     testEbcdicDecode();
     testEbcdicDecodeDetectsAlreadyAsciiHeader();
     testDecodeSamplesAllFormats();

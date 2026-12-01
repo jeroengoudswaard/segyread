@@ -48,9 +48,13 @@ PyramidLevel buildFinestLevel(const BuildParams& p, ThreadPool& pool, const Prog
 
             for (int64_t t = traceStart; t < traceEnd; ++t) {
                 int64_t physicalTrace = p.traceIndexMap ? p.traceIndexMap[t] : t;
-                const uint8_t* traceBase = p.fileBase + kHeaderTotalSize + size_t(physicalTrace) * p.traceStrideBytes;
-                const uint8_t* sampleBase = traceBase + kTraceHeaderSize;
-                decodeSamples(sampleBase, traceBuf.data(), size_t(p.samplesPerTrace), p.formatCode);
+                if (p.source) {
+                    p.source->read(physicalTrace, 0, p.samplesPerTrace, traceBuf.data(), 0);
+                } else {
+                    const uint8_t* traceBase =
+                        p.fileBase + kHeaderTotalSize + size_t(physicalTrace) * p.traceStrideBytes;
+                    decodeSamples(traceBase + kTraceHeaderSize, traceBuf.data(), size_t(p.samplesPerTrace), p.formatCode);
+                }
 
                 for (int sb = 0; sb < level.sampleBlocks; ++sb) {
                     int64_t sampleStart = int64_t(sb) * p.blockFactor;

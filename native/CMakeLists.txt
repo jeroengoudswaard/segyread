@@ -74,6 +74,20 @@ if(SEGY_FS_LIBS)
     target_link_libraries(segycore PUBLIC ${SEGY_FS_LIBS}) # propagates to everything below
 endif()
 
+# --- ZGY (COPILOT 72): OpenZGY, fetched and built as an object library. ---
+# Its objects are linked into each program directly (see segy_link_zgy):
+# inside a static library the linker would drop its self-registering
+# file back ends.
+option(SEGY_WITH_ZGY "Read ZGY volumes with OpenZGY" ON)
+if(SEGY_WITH_ZGY)
+    include(cmake/openzgy.cmake)
+endif()
+function(segy_link_zgy target)
+    if(SEGY_WITH_ZGY)
+        target_link_libraries(${target} PRIVATE openzgy)
+    endif()
+endfunction()
+
 # --- segyviewercore: renderer/loader/chrome/analysis/bandpass. Qt-free. -----
 add_library(segyviewercore STATIC
     viewer/renderer.cpp
@@ -94,6 +108,12 @@ add_library(segyviewercore STATIC
 )
 target_include_directories(segyviewercore PUBLIC viewer)
 target_link_libraries(segyviewercore PUBLIC segycore)
+if(SEGY_WITH_ZGY)
+    target_sources(segyviewercore PRIVATE viewer/zgy_volume.cpp)
+    target_compile_definitions(segyviewercore PUBLIC SEGY_HAVE_ZGY)
+    target_include_directories(segyviewercore PRIVATE $<TARGET_PROPERTY:openzgy,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_compile_definitions(segyviewercore PRIVATE OPENZGY_STATIC)
+endif()
 
 # --- segyviewer: the Qt shell. ---------------------------------------------
 set(SEGY_VIEWER_SOURCES
@@ -119,6 +139,7 @@ else()
     add_executable(segyviewer WIN32 ${SEGY_VIEWER_SOURCES})
 endif()
 target_link_libraries(segyviewer PRIVATE segyviewercore Qt${SEGY_QT_USED}::Widgets Qt${SEGY_QT_USED}::Svg)
+segy_link_zgy(segyviewer)
 if(WIN32)
     target_link_libraries(segyviewer PRIVATE dwmapi) # dark title bars, see viewer/qt/dark_titlebar.cpp
 endif()
@@ -154,21 +175,19 @@ endif()
 add_executable(segytest test/test_main.cpp)
 target_include_directories(segytest PRIVATE test)
 target_link_libraries(segytest PRIVATE segyviewercore)
+segy_link_zgy(segytest)
 
 # --- segybench --------------------------------------------------------------
-# --- ZGY (COPILOT 72): OpenZGY, fetched and built as a static library. ----
-option(SEGY_WITH_ZGY "Read ZGY volumes with OpenZGY" ON)
+add_executable(segybench bench/bench_main.cpp)
+target_include_directories(segybench PRIVATE test)
+target_link_libraries(segybench PRIVATE segyviewercore) # wiggle.cpp benchmark needs it; pulls in segycore too
+segy_link_zgy(segybench)
 if(SEGY_WITH_ZGY)
-    include(cmake/openzgy.cmake)
     add_executable(zgyprobe zgy/zgyprobe.cpp)
     target_link_libraries(zgyprobe PRIVATE openzgy segycore)
     add_executable(zgymake zgy/zgymake.cpp)
     target_link_libraries(zgymake PRIVATE openzgy segycore)
 endif()
-
-add_executable(segybench bench/bench_main.cpp)
-target_include_directories(segybench PRIVATE test)
-target_link_libraries(segybench PRIVATE segyviewercore) # wiggle.cpp benchmark needs it; pulls in segycore too
 
 # --- gen_fixture (dev utility: writes a synthetic .sgy for manual testing) --
 add_executable(gen_fixture test/gen_fixture_main.cpp src/segy_format.cpp)

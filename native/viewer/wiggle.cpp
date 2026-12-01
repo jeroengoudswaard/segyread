@@ -37,7 +37,8 @@ std::vector<int64_t> selectTraces(const ViewRange& view, int64_t traceCount, int
 WiggleLayout computeWiggleLayout(const RenderContext& ctx, const ViewRange& view, int plotWidth, int plotHeight,
                                   double gainDb, bool reversePolarity, const AmplitudeProcessing* processing) {
     WiggleLayout layout;
-    if (plotWidth <= 0 || plotHeight <= 0 || !ctx.file || !ctx.file->isOpen() || ctx.traceCount <= 0) return layout;
+    if (plotWidth <= 0 || plotHeight <= 0 || ctx.traceCount <= 0) return layout;
+    if (!ctx.source && (!ctx.file || !ctx.file->isOpen())) return layout;
 
     int maxTraces = std::max(1, plotWidth / kMinPixelsPerTrace);
     std::vector<int64_t> traceIndices = selectTraces(view, ctx.traceCount, maxTraces);
@@ -71,7 +72,7 @@ WiggleLayout computeWiggleLayout(const RenderContext& ctx, const ViewRange& view
     layout.traces.resize(traceIndices.size());
 
     int sampleFormatSize = sampleFormatSizeBytes(ctx.binHeader.formatCode);
-    const uint8_t* fileBase = ctx.file->data();
+    const uint8_t* fileBase = ctx.source ? nullptr : ctx.file->data();
 
     // Not much vertical oversampling -> one vertex per raw sample (exact,
     // per spec: "just straight lines between samples"). Zoomed out far
@@ -79,6 +80,11 @@ WiggleLayout computeWiggleLayout(const RenderContext& ctx, const ViewRange& view
     // a min/max envelope per row instead, so point count stays O(plotHeight)
     // regardless of how many raw samples are actually in view.
     bool useEnvelope = decodedCount > plotHeight * 2;
+    // A source with coarser levels (ZGY): a zoomed-out view reads one of
+    // them, as the variable-density renderer does.
+    const int lod = ctx.source ? preferredLod(std::max(1.0, traceSpan / double(traceIndices.size())),
+                                              double(decodedCount) / double(std::max(1, plotHeight)))
+                               : 0;
 
     // Computed gain/AGC: same padded-decode approach as renderer.cpp, so
     // AGC values don't shift as the view pans.
@@ -97,14 +103,23 @@ WiggleLayout computeWiggleLayout(const RenderContext& ctx, const ViewRange& view
         std::vector<float> padded(processingOn ? size_t(paddedCount) : 0);
         for (size_t i = begin; i < end; ++i) {
             int64_t absTrace = traceIndices[i];
-            const uint8_t* traceBase = fileBase + kHeaderTotalSize + size_t(absTrace) * ctx.traceStrideBytes;
-            if (processingOn) {
+            if (ctx.source) {
+                if (processingOn) {
+                    ctx.source->read(absTrace, ps0, paddedCount, padded.data(), lod);
+                    processor.apply(padded.data());
+                    std::copy_n(padded.data() + (s0 - ps0), decodedCountSz, decoded.data());
+                } else {
+                    ctx.source->read(absTrace, s0, decodedCount, decoded.data(), lod);
+                }
+            } else if (processingOn) {
+                const uint8_t* traceBase = fileBase + kHeaderTotalSize + size_t(absTrace) * ctx.traceStrideBytes;
                 const uint8_t* paddedBase =
                     traceBase + kTraceHeaderSize + size_t(ps0) * size_t(sampleFormatSize);
                 decodeSamples(paddedBase, padded.data(), size_t(paddedCount), ctx.binHeader.formatCode);
                 processor.apply(padded.data());
                 std::copy_n(padded.data() + (s0 - ps0), decodedCountSz, decoded.data());
             } else {
+                const uint8_t* traceBase = fileBase + kHeaderTotalSize + size_t(absTrace) * ctx.traceStrideBytes;
                 const uint8_t* sampleBase = traceBase + kTraceHeaderSize + size_t(s0) * size_t(sampleFormatSize);
                 decodeSamples(sampleBase, decoded.data(), size_t(decodedCount), ctx.binHeader.formatCode);
             }

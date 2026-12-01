@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include "segy_tracesource.h"
 #include <vector>
 #include <functional>
 #include "segy_format.h"
@@ -81,6 +82,8 @@ struct BuildParams {
     // identity mapping, i.e. today's whole-file-in-order behavior, at no
     // extra cost beyond one branch per trace.
     const int64_t* traceIndexMap = nullptr;
+    // When set, samples come from here (a ZGY volume) instead of fileBase.
+    const TraceSource* source = nullptr;
 };
 
 // Progress callback invoked from the calling thread's caller (i.e. called

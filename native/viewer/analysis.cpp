@@ -45,6 +45,10 @@ std::vector<float> decodeTraceRange(const RenderContext& ctx, int64_t traceIdx, 
     int s1 = std::clamp<int32_t>(sampleEnd, s0, samplesPerTrace);
     std::vector<float> out(size_t(s1 - s0));
     if (out.empty()) return out;
+    if (ctx.source) {
+        ctx.source->read(traceIdx, s0, s1 - s0, out.data(), 0);
+        return out;
+    }
     const uint8_t* fileBase = ctx.file->data();
     const uint8_t* traceBase = fileBase + kHeaderTotalSize + size_t(traceIdx) * ctx.traceStrideBytes;
     int sampleSize = sampleFormatSizeBytes(ctx.binHeader.formatCode);
@@ -67,7 +71,7 @@ HistogramResult computeHistogram(const RenderContext& ctx, int64_t traceStart, i
     for (int i = 0; i < numBins; ++i) result.binCenters[size_t(i)] = rangeMin + (float(i) + 0.5f) * binWidth;
 
     std::vector<int64_t> counts(size_t(numBins), 0);
-    if (!ctx.file || !ctx.file->isOpen() || ctx.traceCount <= 0) return result;
+    if ((!ctx.source && (!ctx.file || !ctx.file->isOpen())) || ctx.traceCount <= 0) return result;
 
     for (int64_t traceIdx : strideTraceIndices(traceStart, traceEnd, ctx.traceCount, kHistogramMaxTraces)) {
         std::vector<float> samples = decodeTraceRange(ctx, traceIdx, sampleStart, sampleEnd);
@@ -96,7 +100,7 @@ HistogramResult computeHistogram(const RenderContext& ctx, int64_t traceStart, i
 SpectrumResult computeSpectrum(const RenderContext& ctx, int64_t traceStart, int64_t traceEnd, int32_t sampleStart,
                                 int32_t sampleEnd, double sampleIntervalUs, int smoothPoints) {
     SpectrumResult result;
-    if (!ctx.file || !ctx.file->isOpen() || ctx.traceCount <= 0 || sampleIntervalUs <= 0) return result;
+    if ((!ctx.source && (!ctx.file || !ctx.file->isOpen())) || ctx.traceCount <= 0 || sampleIntervalUs <= 0) return result;
 
     std::vector<int64_t> traceIndices = strideTraceIndices(traceStart, traceEnd, ctx.traceCount, kSpectrumMaxTraces);
     if (traceIndices.empty()) return result;

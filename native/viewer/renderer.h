@@ -13,6 +13,7 @@
 #include "segy_pyramid.h"
 #include "segy_mmap.h"
 #include "threadpool.h"
+#include "segy_tracesource.h"
 
 namespace segy {
 
@@ -30,6 +31,8 @@ struct RenderContext {
     int64_t traceCount = 0;
     size_t traceStrideBytes = 0;
     ThreadPool* pool = nullptr;
+    // When set, samples come from here (a ZGY volume) instead of `file`.
+    const TraceSource* source = nullptr;
 };
 
 // Caps how many samples renderExactPath decodes for one frame. When the

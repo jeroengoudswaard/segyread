@@ -116,8 +116,11 @@ void renderExactPath(const RenderContext& ctx, const ViewRange& v, uint32_t* pix
     int decodedWidth = int((visibleTraceCount + stride - 1) / stride);
 
     std::vector<float> decoded(size_t(decodedWidth) * size_t(decodedHeight));
-    const uint8_t* fileBase = ctx.file->data();
+    const uint8_t* fileBase = ctx.source ? nullptr : ctx.file->data();
     int sampleSize = sampleFormatSizeBytes(ctx.binHeader.formatCode);
+    // A source with coarser levels (ZGY) answers a zoomed-out view from one
+    // of them: never blurrier than the pixels, far less to read.
+    const int lod = ctx.source ? preferredLod(double(stride), double(decodedHeight) / double(height)) : 0;
 
     // Computed gain/AGC (amplitude.h): decode a padded range so AGC sees
     // the same neighborhood no matter where the view starts, process it,
@@ -137,8 +140,18 @@ void renderExactPath(const RenderContext& ctx, const ViewRange& v, uint32_t* pix
         std::vector<float> padded(processingOn ? size_t(paddedHeight) : 0);
         for (size_t lt = ltBegin; lt < ltEnd; ++lt) {
             int64_t absTrace = std::min<int64_t>(t0 + int64_t(lt) * stride, t1 - 1);
-            const uint8_t* traceBase = fileBase + kHeaderTotalSize + size_t(absTrace) * ctx.traceStrideBytes;
             float* out = decoded.data() + lt * size_t(decodedHeight);
+            if (ctx.source) {
+                if (!processingOn) {
+                    ctx.source->read(absTrace, s0, decodedHeight, out, lod);
+                    continue;
+                }
+                ctx.source->read(absTrace, ps0, paddedHeight, padded.data(), lod);
+                processor.apply(padded.data());
+                std::copy_n(padded.data() + (s0 - ps0), size_t(decodedHeight), out);
+                continue;
+            }
+            const uint8_t* traceBase = fileBase + kHeaderTotalSize + size_t(absTrace) * ctx.traceStrideBytes;
             if (!processingOn) {
                 const uint8_t* sampleBase = traceBase + kTraceHeaderSize + size_t(s0) * size_t(sampleSize);
                 decodeSamples(sampleBase, out, size_t(decodedHeight), ctx.binHeader.formatCode);
@@ -243,7 +256,7 @@ double renderFrame(const RenderContext& ctx, const ViewRange& view, uint32_t* pi
     manualClip = effectiveClip(manualClip, ctx.pyramid->globalMin, ctx.pyramid->globalMax, processing);
     auto start = std::chrono::high_resolution_clock::now();
 
-    if (ctx.file && ctx.file->isOpen()) {
+    if (ctx.source || (ctx.file && ctx.file->isOpen())) {
         renderExactPath(ctx, view, pixels, width, height, gainDb, colorScale, manualClip, reversePolarity,
                         colorScaleFlipped, processing);
     }
