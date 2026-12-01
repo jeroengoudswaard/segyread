@@ -1697,20 +1697,28 @@ void testSigcorAgainstReference() {
     segy::SigcorParams p; // the reference defaults: NSKIP 3, IRANSK 2, CCMIN 0.65, SHMAX 20 ms, beta 5
     SigcorSynthetic noisy = makeSigcorSynthetic(traces, samples, dt, 30.0, 0.4, 1.0, 0.75, 41);
     check(noisy, p, 100, 299, "defaults");
-    // Use an impulse rather than std::normal_distribution to cover both
-    // statuses deterministically across standard-library implementations.
-    SigcorSynthetic mixedPolarity;
-    mixedPolarity.traces = traces;
-    mixedPolarity.samples = samples;
-    mixedPolarity.data.assign(size_t(traces), std::vector<float>(size_t(samples), 0.0f));
-    for (int tr = 0; tr < traces; ++tr) mixedPolarity.data[size_t(tr)][200] = tr % 2 == 0 ? 1.0f : -1.0f;
+    // Fixed decorrelated patterns avoid implementation-defined normal draws
+    // and keep both status paths covered across standard libraries.
+    SigcorSynthetic mixedPatterns;
+    mixedPatterns.traces = traces;
+    mixedPatterns.samples = samples;
+    mixedPatterns.data.assign(size_t(traces), std::vector<float>(size_t(samples), 0.0f));
+    for (int tr = 0; tr < traces; ++tr) {
+        uint32_t state = tr % 2 == 0 ? 0x12345678u : 0x9abcdef0u;
+        for (float& sample : mixedPatterns.data[size_t(tr)]) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            sample = (state & 1u) != 0 ? 1.0f : -1.0f;
+        }
+    }
     p.removeDc = false;
     p.nskip = 1;
     p.iransk = 0;
-    SigcorReference ref = check(mixedPolarity, p, 100, 299, "alternating polarity, accepted");
+    SigcorReference ref = check(mixedPatterns, p, 100, 299, "same-pattern pairs, accepted");
     CHECK(ref.accepted == traces - 2);
     p.nskip = 2;
-    ref = check(mixedPolarity, p, 100, 299, "alternating polarity, low correlation");
+    ref = check(mixedPatterns, p, 100, 299, "decorrelated pairs, low correlation");
     CHECK(ref.accepted == 0 && countStatus(ref, segy::SigcorPairStatus::LowCorrelation) == traces - 3);
     p = segy::SigcorParams{};
     p.removeDc = false;
