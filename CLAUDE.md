@@ -155,12 +155,6 @@ non-modal, the hook couldn't accept it), Calculator, Time-Depth.
 ## Open observations (to do / could be better)
 
 **Next up (status 2026-11-26; everything else requested is done and pushed)**
-- **Failing test:** `segytest` reports 1 failure in 88,412 checks:
-  `test_main.cpp:1694`, Signal/Noise "both paths covered" (accepted 45,
-  low-correlation 0). It comes from commit `7e8ada2` and fails on that
-  commit alone too. Probable cause: `std::normal_distribution` gives
-  different noise on MSVC. Fix: seed a fixed sequence the test controls. It passes on
-  Linux/GCC (Rocky build: 0 failures), which confirms the MSVC cause.
 - **Print in wiggle mode:** Print and Export always draws variable
   density, even when the panel shows wiggles (found in the 2026-12-03
   interface audit; see the README section "Interface audit").
