@@ -30,9 +30,8 @@ struct DisplaySettings {
     bool showColorBar = true;
     bool showGridLines = true;
     SeismicDisplayMode seismicMode = SeismicDisplayMode::VariableDensity;
-    bool wiggleInfill = true;
-    // Mirrors the display left-right. Entirely a Qt-shell concern (like
-    // wiggleInfill above) -- renderer.cpp/chrome.cpp render the normal,
+    // Mirrors the display left-right. Entirely a Qt-shell concern --
+    // renderer.cpp/chrome.cpp render the normal,
     // unmirrored raster/geometry, and the Qt shell (viewer_qt.cpp) mirrors
     // the finished pixels/wiggle coordinates and un-mirrors screen<->data
     // coordinate conversion (mouse hover, box select, zoom-at-cursor, pan)
@@ -50,11 +49,6 @@ struct DisplaySettings {
     // renderer.h's ManualClip for what posMagnitude/negMagnitude mean and
     // how gainDb still composes with it.
     ManualClip manualClip;
-    // Right-click the amplitude scale legend > Lock Scale -- reserved for a
-    // future reprocessing/data-change feature to check before silently
-    // re-deriving the auto clip out from under a manual one; not enforced
-    // anywhere yet since nothing currently changes a loaded file's data.
-    bool clipLocked = false;
     // Display Parameters' "Reverse Polarity" -- flips the sign of every
     // displayed sample. Lives here (not the Qt shell's per-mode wiggle
     // settings) because it applies identically to both Variable Density

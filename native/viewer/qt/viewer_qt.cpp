@@ -1,5 +1,6 @@
 #include "viewer_qt.h"
 #include "print_dialog.h"
+#include "survey_map_window.h"
 #ifdef SEGY_HAVE_ZGY
 #include "zgy_volume.h"
 #endif
@@ -104,15 +105,6 @@
 #include <cstring>
 
 namespace segyqt {
-
-// Qt 5 (Rocky/RHEL 8) and Qt 6: a mouse event's position.
-#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
-inline QPointF eventPos(const QMouseEvent* e) { return e->localPos(); }
-inline QPointF eventGlobalPos(const QMouseEvent* e) { return e->screenPos(); }
-#else
-inline QPointF eventPos(const QMouseEvent* e) { return e->position(); }
-inline QPointF eventGlobalPos(const QMouseEvent* e) { return e->globalPosition(); }
-#endif
 
 namespace {
 QFile* perfFile() {
@@ -452,6 +444,8 @@ void addButtonRow(QDialog* dialog, QVBoxLayout* layout,
     layout->addLayout(row);
 }
 
+} // namespace
+
 // Every result window's Recompute: orange when the settings (or the data)
 // differ from what is on screen, plain when it is up to date.
 void styleRecomputeButton(QPushButton* button, bool useful) {
@@ -461,6 +455,8 @@ void styleRecomputeButton(QPushButton* button, bool useful) {
                                         : QString()));
     button->setToolTip(useful ? "Recompute: the settings or the data changed" : "Recompute: up to date");
 }
+
+namespace {
 
 // Shared by SegyCanvas::makeRenderContext() and MainWindow's
 // compute-and-show Histogram/Spectrum methods -- same fields either way,
@@ -906,6 +902,22 @@ QIcon colorScalePreviewIcon(segy::ColorScale scale, bool flipped) {
     painter.drawRect(0, 0, kWidth - 1, kHeight - 1);
     return QIcon(pixmap);
 }
+
+// The colour maps, in menu order: the colour bar's right-click menu and
+// Display Parameters list the same ones.
+struct ColorScaleEntry {
+    const char* label;
+    segy::ColorScale scale;
+};
+const ColorScaleEntry kColorScales[] = {
+    {"Red - White - Blue", segy::ColorScale::RedWhiteBlue},
+    {"Red - White - Black", segy::ColorScale::RedWhiteBlack},
+    {"Grayscale (White to Black)", segy::ColorScale::GrayscaleWhiteToBlack},
+    {"Grayscale (Black to White)", segy::ColorScale::GrayscaleBlackToWhite},
+    {"Yellow - Red - White - Black - Cyan", segy::ColorScale::YellowRedWhiteBlackCyan},
+    {"Rainbow", segy::ColorScale::Rainbow},
+    {"Red - Yellow - Green", segy::ColorScale::RedYellowGreen},
+};
 
 class OctaveBandCrosshairOverlay : public QWidget {
 public:
@@ -1751,7 +1763,7 @@ void SpectrumDialog::applySettings() {
     app_.spectrum.smoothPoints = smoothCombo_->currentData().toInt();
 }
 
-DisplayParametersDialog::DisplayParametersDialog(AppState& app, QWidget* parent) : QDialog(parent), app_(app) {
+DisplayParametersDialog::DisplayParametersDialog(AppState& app, QWidget* parent) : QDialog(parent), app_(&app) {
     setWindowTitle("Display Parameters");
     setModal(false);
 
@@ -1774,45 +1786,119 @@ DisplayParametersDialog::DisplayParametersDialog(AppState& app, QWidget* parent)
     grid->addWidget(variableDensityRadio_, 0, 1);
     grid->addWidget(wiggleRadio_, 0, 2);
 
+    // Colour map (Variable Density): the same list as the colour bar's menu.
+    colorScaleCombo_ = new QComboBox();
+    colorScaleCombo_->setIconSize(QSize(96, 16));
+    for (const ColorScaleEntry& entry : kColorScales) colorScaleCombo_->addItem(entry.label, int(entry.scale));
+    flipColorCheck_ = new QCheckBox("Flip");
+    flipColorCheck_->setToolTip("Flip: run the colour map the other way");
+    grid->addWidget(caption("Colour map"), 1, 0);
+    grid->addWidget(colorScaleCombo_, 1, 1);
+    grid->addWidget(flipColorCheck_, 1, 2);
+
     positiveFillCheck_ = new QCheckBox("Positive Fill");
     negativeFillCheck_ = new QCheckBox("Negative Fill");
     centerLineCheck_ = new QCheckBox("Centre Line");
     positiveFillCheck_->setToolTip("Positive Fill: fill the positive lobes black (variable area)");
     negativeFillCheck_->setToolTip("Negative Fill: fill the negative lobes black");
     centerLineCheck_->setToolTip("Centre Line: a grey zero line under every trace");
-    grid->addWidget(caption("Wiggle"), 1, 0);
-    grid->addWidget(positiveFillCheck_, 1, 1);
-    grid->addWidget(negativeFillCheck_, 1, 2);
-    grid->addWidget(centerLineCheck_, 2, 1);
+    grid->addWidget(caption("Wiggle"), 2, 0);
+    grid->addWidget(positiveFillCheck_, 2, 1);
+    grid->addWidget(negativeFillCheck_, 2, 2);
+    grid->addWidget(centerLineCheck_, 3, 1);
 
     gainSpin_ = new QDoubleSpinBox();
     gainSpin_->setRange(-6.0, 24.0);
     gainSpin_->setDecimals(1);
+    gainSpin_->setSingleStep(3.0);
     gainSpin_->setSuffix(" dB");
-    reversePolarityCheck_ = new QCheckBox("Reverse Polarity");
-    grid->addWidget(caption("Gain"), 3, 0);
-    grid->addWidget(gainSpin_, 3, 1);
-    grid->addWidget(reversePolarityCheck_, 3, 2);
+    reversePolarityCheck_ = new QCheckBox("Reverse");
+    reversePolarityCheck_->setToolTip("Reverse: show every sample with the opposite sign");
+    QPushButton* clipButton = new QPushButton("Clip...");
+    clipButton->setToolTip("Clip: the amplitudes at the two ends of the colour scale");
+    grid->addWidget(caption("Gain"), 4, 0);
+    grid->addWidget(gainSpin_, 4, 1);
+    grid->addWidget(clipButton, 4, 2, Qt::AlignLeft);
+    // AGC on the display only (Processing > Amplitude Processing writes a dataset).
+    agcCheck_ = new QCheckBox("On");
+    agcCheck_->setToolTip("AGC: automatic gain control on the display, no new dataset");
+    agcWindowSpin_ = new QDoubleSpinBox();
+    agcWindowSpin_->setRange(4.0, 20000.0);
+    agcWindowSpin_->setDecimals(0);
+    agcWindowSpin_->setSingleStep(50.0);
+    agcWindowSpin_->setSuffix(" ms window");
+    agcWindowSpin_->setToolTip("Window: length of the RMS window centred on each sample");
+    agcLevelSpin_ = new QDoubleSpinBox();
+    agcLevelSpin_->setRange(1.0, 100.0);
+    agcLevelSpin_->setDecimals(0);
+    agcLevelSpin_->setSingleStep(5.0);
+    agcLevelSpin_->setSuffix(" % level");
+    agcLevelSpin_->setToolTip("Level: where each window's RMS lands, in percent of the largest amplitude shown");
+    QHBoxLayout* agcRow = new QHBoxLayout();
+    agcRow->addWidget(agcWindowSpin_);
+    agcRow->addWidget(agcLevelSpin_);
+    grid->addWidget(caption("AGC"), 5, 0);
+    grid->addWidget(agcCheck_, 5, 1);
+    grid->addLayout(agcRow, 5, 2);
+    grid->addWidget(caption("Polarity"), 6, 0);
+    grid->addWidget(reversePolarityCheck_, 6, 1, 1, 2);
+    // Scale bar and the trace spacing it is drawn from, together.
+    scaleBarCheck_ = new QCheckBox("Show");
+    scaleBarCheck_->setToolTip("Scale bar: distance along the line, from the trace spacing");
+    traceSpacingSpin_ = new QDoubleSpinBox();
+    traceSpacingSpin_->setRange(0.0, 100000.0);
+    traceSpacingSpin_->setDecimals(2);
+    traceSpacingSpin_->setSuffix(" m between traces");
+    traceSpacingSpin_->setSpecialValueText("trace spacing unknown: type it");
+    traceSpacingSpin_->setToolTip("Trace spacing: from the coordinates when the file has them; also used by the "
+                                  "f-k filter");
+    grid->addWidget(caption("Scale bar"), 7, 0);
+    grid->addWidget(scaleBarCheck_, 7, 1);
+    grid->addWidget(traceSpacingSpin_, 7, 2);
     layout->addLayout(grid);
 
+    // Every change shows at once: no OK/Apply.
     connect(variableDensityRadio_, &QRadioButton::toggled, this, [this](bool checked) {
-        segy::SeismicDisplayMode mode = checked ? segy::SeismicDisplayMode::VariableDensity
-                                                 : segy::SeismicDisplayMode::Wiggle;
-        if (onModeChanged_) onModeChanged_(mode);
-        updateWiggleEnabled();
+        if (syncing_) return;
+        if (onModeChanged_) {
+            onModeChanged_(checked ? segy::SeismicDisplayMode::VariableDensity : segy::SeismicDisplayMode::Wiggle);
+        }
+        updateEnabled();
     });
+    connect(colorScaleCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { applySettings(); });
+    connect(gainSpin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double value) {
+        if (!syncing_ && onGainChanged_) onGainChanged_(value);
+    });
+    for (QCheckBox* check : {flipColorCheck_, positiveFillCheck_, negativeFillCheck_, centerLineCheck_, reversePolarityCheck_}) {
+        connect(check, &QCheckBox::toggled, this, [this](bool) { applySettings(); });
+    }
+    connect(clipButton, &QPushButton::clicked, this, [this]() {
+        if (onClipRequested_) onClipRequested_();
+    });
+    auto agcChanged = [this]() {
+        if (syncing_ || !onProcessingChanged_) return;
+        segy::AmplitudeProcessing processing = app_->display.processing;
+        processing.agcEnabled = agcCheck_->isChecked();
+        processing.agcWindowMs = agcWindowSpin_->value();
+        processing.agcLevelPercent = agcLevelSpin_->value();
+        onProcessingChanged_(processing);
+    };
+    connect(agcCheck_, &QCheckBox::toggled, this, agcChanged);
+    connect(scaleBarCheck_, &QCheckBox::toggled, this, [this](bool) { applySettings(); });
+    connect(traceSpacingSpin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double value) {
+        if (syncing_ || !app_->loaded) return;
+        app_->foreground->traceSpacingM = value;
+        if (onApplied_) onApplied_();
+    });
+    connect(agcWindowSpin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, agcChanged);
+    connect(agcLevelSpin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, agcChanged);
+    addButtonRow(this, layout, {{"Close", [this]() { accept(); }}});
 
-    addButtonRow(this, layout,
-                 {
-                     {"OK",
-                      [this]() {
-                          applySettings();
-                          accept();
-                      }},
-                     {"Apply", [this]() { applySettings(); }},
-                     {"Cancel", [this]() { reject(); }},
-                 });
+    refreshFromAppState();
+}
 
+void DisplayParametersDialog::setAppState(AppState& app) {
+    app_ = &app;
     refreshFromAppState();
 }
 
@@ -1821,9 +1907,13 @@ void DisplayParametersDialog::showEvent(QShowEvent* event) {
     refreshFromAppState();
 }
 
-void DisplayParametersDialog::updateWiggleEnabled() {
+void DisplayParametersDialog::updateEnabled() {
     const bool wiggle = wiggleRadio_->isChecked();
     for (QCheckBox* check : {positiveFillCheck_, negativeFillCheck_, centerLineCheck_}) check->setEnabled(wiggle);
+    colorScaleCombo_->setEnabled(!wiggle);
+    flipColorCheck_->setEnabled(!wiggle);
+    agcWindowSpin_->setEnabled(agcCheck_->isChecked());
+    agcLevelSpin_->setEnabled(agcCheck_->isChecked());
 }
 
 void DisplayParametersDialog::setGainChangedCallback(std::function<void(double)> callback) {
@@ -1835,27 +1925,45 @@ void DisplayParametersDialog::setModeChangedCallback(std::function<void(segy::Se
 }
 
 void DisplayParametersDialog::refreshFromAppState() {
-    variableDensityRadio_->blockSignals(true);
-    variableDensityRadio_->setChecked(app_.display.seismicMode == segy::SeismicDisplayMode::VariableDensity);
-    wiggleRadio_->setChecked(app_.display.seismicMode == segy::SeismicDisplayMode::Wiggle);
-    variableDensityRadio_->blockSignals(false);
-    gainSpin_->setValue(app_.display.gainDb);
-    const WigglePresentationSettings& w = app_.wigglePresentation;
-    reversePolarityCheck_->setChecked(app_.display.reversePolarity);
-    centerLineCheck_->setChecked(w.centerLine);
-    positiveFillCheck_->setChecked(w.positiveFill);
-    negativeFillCheck_->setChecked(w.negativeFill);
-    updateWiggleEnabled();
+    syncing_ = true;
+    AppState& app = *app_;
+    variableDensityRadio_->setChecked(app.display.seismicMode == segy::SeismicDisplayMode::VariableDensity);
+    wiggleRadio_->setChecked(app.display.seismicMode == segy::SeismicDisplayMode::Wiggle);
+    colorScaleCombo_->setCurrentIndex(std::max(0, colorScaleCombo_->findData(int(app.display.colorScale))));
+    for (int i = 0; i < colorScaleCombo_->count(); ++i) {
+        colorScaleCombo_->setItemIcon(
+            i, colorScalePreviewIcon(segy::ColorScale(colorScaleCombo_->itemData(i).toInt()), app.display.colorScaleFlipped));
+    }
+    flipColorCheck_->setChecked(app.display.colorScaleFlipped);
+    gainSpin_->setValue(app.display.gainDb);
+    reversePolarityCheck_->setChecked(app.display.reversePolarity);
+    agcCheck_->setChecked(app.display.processing.agcEnabled);
+    agcWindowSpin_->setValue(app.display.processing.agcWindowMs);
+    agcLevelSpin_->setValue(app.display.processing.agcLevelPercent);
+    scaleBarCheck_->setChecked(app.showScaleBar);
+    traceSpacingSpin_->setEnabled(app.loaded);
+    traceSpacingSpin_->setValue(app.loaded ? traceSpacingOf(*app.foreground) : 0.0);
+    centerLineCheck_->setChecked(app.wigglePresentation.centerLine);
+    positiveFillCheck_->setChecked(app.wigglePresentation.positiveFill);
+    negativeFillCheck_->setChecked(app.wigglePresentation.negativeFill);
+    updateEnabled();
+    syncing_ = false;
 }
 
 void DisplayParametersDialog::applySettings() {
-    // Gain goes through the callback so the toolbar slider and label follow.
-    if (onGainChanged_) onGainChanged_(gainSpin_->value());
-    app_.display.reversePolarity = reversePolarityCheck_->isChecked();
-    WigglePresentationSettings& w = app_.wigglePresentation;
+    if (syncing_) return;
+    AppState& app = *app_;
+    app.display.colorScale = segy::ColorScale(colorScaleCombo_->currentData().toInt());
+    const bool flipChanged = app.display.colorScaleFlipped != flipColorCheck_->isChecked();
+    app.display.colorScaleFlipped = flipColorCheck_->isChecked();
+    app.display.reversePolarity = reversePolarityCheck_->isChecked();
+    app.showScaleBar = scaleBarCheck_->isChecked();
+    WigglePresentationSettings& w = app.wigglePresentation;
     w.centerLine = centerLineCheck_->isChecked();
     w.positiveFill = positiveFillCheck_->isChecked();
     w.negativeFill = negativeFillCheck_->isChecked();
+    if (flipChanged) refreshFromAppState(); // the previews follow the flip
+    if (onApplied_) onApplied_();
 }
 
 AmplitudeProcessingDialog::AmplitudeProcessingDialog(QWidget* parent) : QDialog(parent) {
@@ -5936,7 +6044,7 @@ PreferencesDialog::PreferencesDialog(const Preferences& initial, const std::vect
     toolbarRow->addStretch();
     layout->addLayout(toolbarRow);
 
-    QGroupBox* drawerGroup = new QGroupBox("Drawer Position");
+    QGroupBox* drawerGroup = new QGroupBox("Sidebar Position");
     QHBoxLayout* drawerLayout = new QHBoxLayout(drawerGroup);
     drawerLeftRadio_ = new QRadioButton("Left");
     drawerRightRadio_ = new QRadioButton("Right");
@@ -5947,6 +6055,20 @@ PreferencesDialog::PreferencesDialog(const Preferences& initial, const std::vect
     drawerLayout->addWidget(drawerLeftRadio_);
     drawerLayout->addWidget(drawerRightRadio_);
     layout->addWidget(drawerGroup);
+
+    QHBoxLayout* labelRow = new QHBoxLayout();
+    labelRow->addWidget(new QLabel("Dataset Name on the Display"));
+    datasetLabelCombo_ = new QComboBox();
+    const std::pair<const char*, DatasetLabelPosition> labelPositions[] = {
+        {"Top Left", DatasetLabelPosition::TopLeft},       {"Bottom Left", DatasetLabelPosition::BottomLeft},
+        {"Top Right", DatasetLabelPosition::TopRight},     {"Bottom Right", DatasetLabelPosition::BottomRight},
+        {"Off", DatasetLabelPosition::Off},
+    };
+    for (const auto& entry : labelPositions) datasetLabelCombo_->addItem(entry.first, int(entry.second));
+    datasetLabelCombo_->setCurrentIndex(std::max(0, datasetLabelCombo_->findData(int(initial.datasetLabelPosition))));
+    labelRow->addWidget(datasetLabelCombo_);
+    labelRow->addStretch();
+    layout->addLayout(labelRow);
 
     connect(toolbarPositionCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             [this](int) { updateDrawerControlState(); });
@@ -6081,10 +6203,11 @@ PreferencesDialog::PreferencesDialog(const Preferences& initial, const std::vect
     uiScaleSpin_->setSuffix("%");
     uiScaleSpin_->setValue(int(initial.uiScalePercent));
 #ifdef Q_OS_WIN
-    // Windows already scales the whole UI per-monitor on its own -- offering
-    // a second, manual override here would just let the two disagree.
-    uiScaleSpin_->setEnabled(false);
-    uiScaleSpin_->setToolTip("Windows already scales the UI automatically based on your display settings.");
+    // Windows already scales the whole UI per-monitor on its own: nothing
+    // to set, so the row is not shown.
+    for (int i = 0; i < scaleRow->count(); ++i) {
+        if (QWidget* w = scaleRow->itemAt(i)->widget()) w->hide();
+    }
 #else
     uiScaleSpin_->setToolTip(
         "Matches the UI to your desktop's scaling when it can't be detected automatically "
@@ -6132,6 +6255,7 @@ Preferences PreferencesDialog::currentPreferences() const {
     Preferences prefs;
     prefs.toolbarPosition = ToolbarPosition(toolbarPositionCombo_->currentData().toInt());
     prefs.drawerPosition = drawerLeftRadio_->isChecked() ? DrawerPosition::Left : DrawerPosition::Right;
+    prefs.datasetLabelPosition = DatasetLabelPosition(datasetLabelCombo_->currentData().toInt());
 #ifdef Q_OS_WIN
     prefs.uiScalePercent = 100.0;
 #else
@@ -6392,21 +6516,8 @@ SegyCanvas::SegyCanvas(AppState& app, QWidget* parent) : QWidget(parent), app_(a
     colorScaleMenu_ = [this](const QPoint& globalPos) {
         QMenu menu(amplitudeScale_);
         menu.setToolTipsVisible(true);
-        struct Entry {
-            const char* label;
-            segy::ColorScale scale;
-        };
-        static const Entry kEntries[] = {
-            {"Red - White - Blue", segy::ColorScale::RedWhiteBlue},
-            {"Red - White - Black", segy::ColorScale::RedWhiteBlack},
-            {"Grayscale (White to Black)", segy::ColorScale::GrayscaleWhiteToBlack},
-            {"Grayscale (Black to White)", segy::ColorScale::GrayscaleBlackToWhite},
-            {"Yellow - Red - White - Black - Cyan", segy::ColorScale::YellowRedWhiteBlackCyan},
-            {"Rainbow", segy::ColorScale::Rainbow},
-            {"Red - Yellow - Green", segy::ColorScale::RedYellowGreen},
-        };
         QActionGroup* group = new QActionGroup(&menu);
-        for (const Entry& entry : kEntries) {
+        for (const ColorScaleEntry& entry : kColorScales) {
             QWidgetAction* action = new QWidgetAction(&menu);
             action->setText(entry.label);
             action->setToolTip(entry.label);
@@ -6440,12 +6551,6 @@ SegyCanvas::SegyCanvas(AppState& app, QWidget* parent) : QWidget(parent), app_(a
         menu.addSeparator();
         QAction* clipAction = menu.addAction("Clip...");
         connect(clipAction, &QAction::triggered, this, [this]() { openClipDialog(); });
-
-        QAction* lockScaleAction = menu.addAction("Lock Scale");
-        lockScaleAction->setCheckable(true);
-        lockScaleAction->setChecked(app_.display.clipLocked);
-        connect(lockScaleAction, &QAction::triggered, this,
-                [this](bool checked) { app_.display.clipLocked = checked; });
 
         menu.exec(globalPos);
     };
@@ -6870,7 +6975,6 @@ void SegyCanvas::handleBoxSelectPress(QMouseEvent* event) {
         app_.activeBoxIndex = int(app_.selectionBoxes.size()) - 1;
         notifyStateChanged();
         update();
-        if (onBoxCompleted_) onBoxCompleted_();
         return;
     }
 
@@ -7042,8 +7146,6 @@ void SegyCanvas::paintIdentOverlayLines(QPainter& painter, const segy::ChromeLay
     if (idents.overlayCyanField < 0 && idents.overlayRedField < 0) return;
     if (chrome.plotWidth <= 0) return;
 
-    const uint8_t* fileBase = app_.foreground->file.data();
-    size_t stride = app_.foreground->traceStrideBytes;
     int64_t traceCount = app_.foreground->traceCount;
     double sampleIntervalMs = app_.foreground->binHeader.sampleIntervalUs / 1000.0;
     if (sampleIntervalMs <= 0.0) return;
@@ -7290,7 +7392,7 @@ void SegyCanvas::paintEvent(QPaintEvent*) {
             bool fillPos = wp.positiveFill;
             bool fillNeg = wp.negativeFill;
             QImage fillImage;
-            if (app_.display.wiggleInfill && (fillPos || fillNeg)) {
+            if (fillPos || fillNeg) {
                 fillImage = QImage(chrome.plotWidth, insetHeight, QImage::Format_ARGB32_Premultiplied);
                 fillImage.fill(Qt::transparent);
             }
@@ -7313,7 +7415,7 @@ void SegyCanvas::paintEvent(QPaintEvent*) {
                     for (QPointF& pt : qpoints) pt.setX(chrome.plotWidth - pt.x());
                 }
 
-                if (app_.display.wiggleInfill && (fillPos || fillNeg)) {
+                if (fillPos || fillNeg) {
                     // "Variable area" fill as horizontal pixel spans in one
                     // image for all traces (see addWiggleFillSpans) -- a
                     // QPainterPath of per-segment quads cost ~130 ms a frame.
@@ -7562,7 +7664,6 @@ void SegyCanvas::setLinkedCrosshair(bool valid, double traceCoord, double timeMs
     update();
 }
 
-void SegyCanvas::setBoxCompletedCallback(std::function<void()> callback) { onBoxCompleted_ = std::move(callback); }
 
 void SegyCanvas::setPickCallback(std::function<void(double, double, bool)> callback) { onPick_ = std::move(callback); }
 
@@ -7884,7 +7985,6 @@ void SegyCanvas::enterXfMode(std::shared_ptr<Dataset> xfDataset, int64_t traceOf
     d.colorScaleFlipped = xf.colorScaleFlipped;
     d.gainDb = 0.0;
     d.manualClip = segy::ManualClip{true, 20.0f, 20.0f, -20.0f};
-    d.clipLocked = false;
     d.reversePolarity = false;
     d.processing = segy::AmplitudeProcessing{};
     d.frequencyAxis = true;
@@ -8182,11 +8282,18 @@ void SegyCanvas::startLoading(const std::filesystem::path& path, std::vector<std
                     if (onDatasetLoaded_) onDatasetLoaded_(dataset);
                 } else {
                     app_.loaded = bool(onLoaded) && app_.foreground->traceCount > 0;
-                    std::fprintf(stderr, "Failed to open SEG-Y file: %s\n", result.error.c_str());
-                    // TODO(UI polish): surface this in-window (e.g. QMessageBox) instead of stderr only.
+                    std::fprintf(stderr, "Failed to open: %s\n", result.error.c_str());
                 }
                 updateStatusBar();
                 update();
+                // Said on screen, not only on stderr: an unreadable file used
+                // to just leave the panel as it was, without a word.
+                if (!result.ok) {
+                    QMessageBox::warning(window(), "Open",
+                                         QString("Could not open %1\n\n%2")
+                                             .arg(QString::fromStdWString(path.filename().wstring()),
+                                                  QString::fromStdString(result.error)));
+                }
             },
             Qt::QueuedConnection);
     }).detach();
@@ -8229,14 +8336,6 @@ MainWindow::MainWindow() : QMainWindow() {
     for (Panel* p : {&panelA_, &panelB_}) {
         p->canvas->setPickCallback(
             [this, p](double traceCoord, double sampleCoord, bool remove) { handlePick(p, traceCoord, sampleCoord, remove); });
-    }
-    for (Panel* p : {&panelA_, &panelB_}) {
-        p->canvas->setBoxCompletedCallback([this, p]() {
-            if (!pendingBoxZoom_ || p != activePanel_) return;
-            pendingBoxZoom_ = false;
-            zoomToBox();
-            if (boxSelectAction_->isChecked()) boxSelectAction_->trigger(); // back to the pointer
-        });
     }
     panelB_.canvas->setActivatedCallback([this]() { setActivePanel(&panelB_); });
 
@@ -8310,30 +8409,6 @@ MainWindow::MainWindow() : QMainWindow() {
         connect(domainTimeAction_, &QAction::triggered, this, [this]() { setDatasetDomain(activePanel_, false); });
         connect(domainDepthAction_, &QAction::triggered, this, [this]() { setDatasetDomain(activePanel_, true); });
     }
-    QMenu* datasetLabelsMenu = new QMenu("Dataset &Labels", this);
-    QActionGroup* datasetLabelsGroup = new QActionGroup(this);
-    const std::pair<const char*, DatasetLabelPosition> labelPositions[] = {
-        {"Top Left", DatasetLabelPosition::TopLeft},
-        {"Bottom Left", DatasetLabelPosition::BottomLeft},
-        {"Top Right", DatasetLabelPosition::TopRight},
-        {"Bottom Right", DatasetLabelPosition::BottomRight},
-        {"Off", DatasetLabelPosition::Off},
-    };
-    for (const auto& entry : labelPositions) {
-        QAction* action = datasetLabelsMenu->addAction(entry.first);
-        action->setCheckable(true);
-        action->setData(int(entry.second));
-        action->setActionGroup(datasetLabelsGroup);
-        connect(action, &QAction::triggered, this, [this, position = entry.second]() {
-            applyDatasetLabelPosition(position);
-            savePreferences();
-        });
-    }
-    connect(datasetLabelsMenu, &QMenu::aboutToShow, this, [this, datasetLabelsGroup]() {
-        for (QAction* action : datasetLabelsGroup->actions()) {
-            action->setChecked(action->data().toInt() == int(datasetLabelPosition_));
-        }
-    });
 
     // Seismic Display: real, working toggles (unlike the placeholders
     // above) -- DisplaySettings is read fresh every frame, so flipping
@@ -8354,16 +8429,6 @@ MainWindow::MainWindow() : QMainWindow() {
     seismicDisplayMenuGroup->addAction(wiggleMenuAction_);
     connect(wiggleMenuAction_, &QAction::triggered, this,
             [this]() { setSeismicMode(segy::SeismicDisplayMode::Wiggle); });
-
-    QAction* wiggleInfillAction = new QAction("Wiggle &Infill", this);
-    wiggleInfillAction->setCheckable(true);
-    wiggleInfillAction->setChecked(true);
-    connect(wiggleInfillAction, &QAction::triggered, this, [this](bool checked) {
-        for (Panel* p : targetPanels()) {
-            p->app.display.wiggleInfill = checked;
-            p->canvas->update();
-        }
-    });
 
     // Processing: everything that computes a new dataset, one flat list.
     QAction* calculatorAction = processingMenu->addAction("&Calculator...");
@@ -8456,11 +8521,6 @@ MainWindow::MainWindow() : QMainWindow() {
         for (Panel* p : targetPanels()) p->canvas->showFullView();
     });
 
-    // Zoom to the selection box: in the View menu only.
-    zoomAction_ = new QAction(iconMagnifier(true), "Zoom to Box", this);
-    zoomAction_->setToolTip("Zoom to the selection box");
-    zoomAction_->setEnabled(false);
-    connect(zoomAction_, &QAction::triggered, this, &MainWindow::zoomToBox);
 
     toolbarSeparators_.push_back(toolbar->addSeparator());
 
@@ -8563,7 +8623,7 @@ MainWindow::MainWindow() : QMainWindow() {
     // "Gain" label was replaced with a disclosure button (caret-up-down)
     // that opens the fuller DisplayParametersDialog.
     gainDetailAction_ = toolbar->addAction(iconAdjustments(), "Display Parameters");
-    gainDetailAction_->setToolTip("Display Parameters: colours, clip, wiggle and gain");
+    gainDetailAction_->setToolTip("Display Parameters: display mode, wiggle fill, gain and polarity");
     connect(gainDetailAction_, &QAction::triggered, this, [this]() {
         // Binds to whichever panel is active the *first* time this opens
         // (a C++ reference can't be rebound to the other panel later if
@@ -8572,12 +8632,21 @@ MainWindow::MainWindow() : QMainWindow() {
         // Zoom/Mooz/Gain/Tool-mode/Pan handling depends on.
         if (!displayParametersDialog_) {
             displayParametersDialog_ = new DisplayParametersDialog(*app_, this);
-            displayParametersDialog_->setWindowTitle(QString("Display Parameters") + datasetTitleSuffix(*app_));
             displayParametersDialog_->setGainChangedCallback([this](double value) { setGainDb(value); });
             displayParametersDialog_->setModeChangedCallback(
                 [this](segy::SeismicDisplayMode mode) { setSeismicMode(mode); });
+            displayParametersDialog_->setAppliedCallback([this]() {
+                refreshAmplitudeProcessingControls(); // the Reverse Polarity button
+                refreshAmplitudeScale();
+                for (Panel* p : {&panelA_, &panelB_}) p->canvas->update();
+            });
+            displayParametersDialog_->setClipRequestedCallback([this]() { activePanel_->canvas->openClipDialog(); });
+            displayParametersDialog_->setProcessingChangedCallback(
+                [this](const segy::AmplitudeProcessing& processing) { setAmplitudeProcessing(processing); });
         }
-        displayParametersDialog_->refreshFromAppState();
+        // Always the active panel's settings.
+        displayParametersDialog_->setAppState(*app_);
+        displayParametersDialog_->setWindowTitle(QString("Display Parameters") + datasetTitleSuffix(*app_));
         displayParametersDialog_->show();
         displayParametersDialog_->raise();
         displayParametersDialog_->activateWindow();
@@ -8632,9 +8701,10 @@ MainWindow::MainWindow() : QMainWindow() {
     // toolbar's layout has settled and undersizes it.
     // The up/down arrows only step in fixed 3 dB increments -- right-click
     // the value between them for an exact, arbitrary value instead.
-    gainValueLabel_->setToolTip("Right-click to enter an exact gain value");
+    gainValueLabel_->setToolTip("Gain: right-click to type a value (Display Parameters)");
     gainValueLabel_->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(gainValueLabel_, &QWidget::customContextMenuRequested, this, [this](const QPoint&) { promptForGainDb(); });
+    connect(gainValueLabel_, &QWidget::customContextMenuRequested, this,
+            [this](const QPoint&) { gainDetailAction_->trigger(); }); // gain is typed in Display Parameters
     gainValueLabelAction_ = toolbar->addWidget(gainValueLabel_);
 
     gainDownAction_ = toolbar->addAction(iconChevronDown(), "Gain -3 dB");
@@ -9100,10 +9170,8 @@ MainWindow::MainWindow() : QMainWindow() {
     if (QWidget* agcButton = toolbar_->widgetForAction(agcAction_)) {
         agcButton->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(agcButton, &QWidget::customContextMenuRequested, this, [this, agcButton](const QPoint& pos) {
-            QMenu menu(this);
-            QAction* params = menu.addAction("AGC Window and Level...");
-            connect(params, &QAction::triggered, this, &MainWindow::openAgcSettings);
-            menu.exec(agcButton->mapToGlobal(pos));
+            (void)pos;
+            gainDetailAction_->trigger(); // its window and level are in Display Parameters
         });
     }
 
@@ -9135,52 +9203,15 @@ MainWindow::MainWindow() : QMainWindow() {
     previousZoomMenuAction->setShortcut(Qt::Key_Backspace);
     QAction* fullViewMenuAction = addMenuMirror(viewMenu, fullViewAction_, "&Full View");
     fullViewMenuAction->setShortcut(Qt::Key_Home);
-    addMenuMirror(viewMenu, zoomAction_, "Zoom to &Box");
     viewMenu->addSeparator();
     addMenuMirror(viewMenu, panAction_, "P&an");
     addMenuMirror(viewMenu, boxSelectAction_, "Bo&x Select");
     viewMenu->addSeparator();
     viewMenu->addAction(variableDensityMenuAction_);
     viewMenu->addAction(wiggleMenuAction_);
-    viewMenu->addAction(wiggleInfillAction);
     addMenuMirror(viewMenu, flipHorizontalAction_, "Flip &Horizontal");
     addMenuMirror(viewMenu, fenceAction_, "F&ence");
     viewMenu->addAction(swapDatasetsAction_);
-    viewMenu->addSeparator();
-    // Scale bar: from the trace spacing (CDP X/Y), or one the user types.
-    QAction* scaleBarAction = viewMenu->addAction("Scale &Bar");
-    scaleBarAction->setCheckable(true);
-    scaleBarAction->setChecked(true);
-    scaleBarAction->setToolTip("Scale Bar: distance along the line, from the trace spacing");
-    QAction* traceSpacingAction = viewMenu->addAction("Trace &Spacing...");
-    traceSpacingAction->setToolTip("Trace Spacing: metres between traces, for the scale bar and the f-k filter");
-    auto askTraceSpacing = [this]() -> bool {
-        AppState& app = activePanel_->app;
-        if (!app.loaded) {
-            flashStatusMessage("No data selected");
-            return false;
-        }
-        const double current = traceSpacingOf(*app.foreground);
-        bool ok = false;
-        const double typed = QInputDialog::getDouble(
-            this, "Trace Spacing",
-            current > 0.0 ? QString("Metres between traces (from the coordinates: %1 m)").arg(current, 0, 'g', 6)
-                          : QString("Metres between traces (the file has no coordinates)"),
-            current > 0.0 ? current : 12.5, 0.001, 100000.0, 3, &ok);
-        if (!ok) return false;
-        app.foreground->traceSpacingM = typed;
-        for (Panel* p : {&panelA_, &panelB_}) p->canvas->update();
-        return true;
-    };
-    connect(traceSpacingAction, &QAction::triggered, this, [askTraceSpacing]() { askTraceSpacing(); });
-    connect(scaleBarAction, &QAction::toggled, this, [this, askTraceSpacing](bool on) {
-        for (Panel* p : targetPanels()) {
-            p->app.showScaleBar = on;
-            p->canvas->update();
-        }
-        // Without coordinates there is nothing to scale by: ask once.
-        if (on && activePanel_->app.loaded && traceSpacingOf(*activePanel_->app.foreground) <= 0.0) askTraceSpacing();
-    });
     viewMenu->addSeparator();
     // Amplitude: gain, AGC, clip and polarity in one place.
     QMenu* gainMenu = viewMenu->addMenu("&Amplitude");
@@ -9192,16 +9223,7 @@ MainWindow::MainWindow() : QMainWindow() {
     gainDownMenuAction->setShortcut(QKeySequence(Qt::Key_Minus));
     connect(gainDownMenuAction, &QAction::triggered, this,
             [this]() { setGainDb(std::clamp(app_->display.gainDb - 3.0, -6.0, 24.0)); });
-    QAction* setGainMenuAction = gainMenu->addAction("&Set Gain...");
-    connect(setGainMenuAction, &QAction::triggered, this, &MainWindow::promptForGainDb);
-    gainMenu->addSeparator();
     addMenuMirror(gainMenu, agcAction_, "&AGC");
-    QAction* agcSettingsAction = gainMenu->addAction("AGC &Window and Level...");
-    connect(agcSettingsAction, &QAction::triggered, this, &MainWindow::openAgcSettings);
-    gainMenu->addSeparator();
-    QAction* clipMenuAction = gainMenu->addAction("&Clip...");
-    connect(clipMenuAction, &QAction::triggered, this, [this]() { activePanel_->canvas->openClipDialog(); });
-    addMenuMirror(gainMenu, reversePolarityAction_, "&Reverse Polarity");
     addMenuMirror(viewMenu, gainDetailAction_, "Display &Parameters...");
     viewMenu->addSeparator();
     // Rebuilt on every open, from whichever panel is active right then.
@@ -9210,8 +9232,10 @@ MainWindow::MainWindow() : QMainWindow() {
         clearMenuCompletely(identsMenu);
         populateIdentsMenu(*identsMenu);
     });
-    viewMenu->addMenu(datasetLabelsMenu);
     viewMenu->addMenu(domainMenu);
+    QAction* surveyMapAction = viewMenu->addAction("Survey &Map");
+    surveyMapAction->setToolTip("Survey Map: the inline and crossline ranges of 3D data on a map");
+    connect(surveyMapAction, &QAction::triggered, this, &MainWindow::openSurveyMap);
     viewMenu->addSeparator();
     QMenu* themeMenu = viewMenu->addMenu("&Theme");
     {
@@ -9295,7 +9319,7 @@ MainWindow::MainWindow() : QMainWindow() {
     });
 
     // Right dock: relocated color bar (Amplitude Scale) and hover readout
-    // (Trace Info), plus a QC Notes placeholder -- see native/README.md
+    // (Trace Info) -- see native/README.md
     // for why these moved off the canvas/status bar for the "Dark Pro" UI.
     dock_ = new QDockWidget("", this);
     dock_->setFeatures(QDockWidget::NoDockWidgetFeatures); // not closable/floatable/movable
@@ -9358,6 +9382,7 @@ MainWindow::MainWindow() : QMainWindow() {
         p->canvas->setViewChangedCallback([this, p]() {
             syncLockedView(p);
             refreshRecomputeButtons();
+            refreshSurveyMapView();
         });
     }
     // "Foreground 1"/"Background 1" (panelA_) vs "...2" (panelB_) -- see
@@ -9692,8 +9717,7 @@ void MainWindow::updateToolbarOverflow() {
     if (toolbar_->layout()) toolbar_->layout()->activate();
 
     int limit = vertical ? toolbar_->height() : toolbar_->width();
-    // zoomAction_ is always the very first candidate and never hidden, so
-    // its widget's geometry is always real/laid-out -- used as a
+    // The first shown candidate's widget geometry is always real/laid-out -- used as a
     // same-style reference size/offset for the manually-positioned More
     // button below, rather than guessing fixed pixel values.
     // (Or the first *shown* candidate, now that Zoom itself can be
@@ -9775,12 +9799,6 @@ void MainWindow::setSplitOrientation(Qt::Orientation orientation) {
     splitViewAction_->setIcon(orientation == Qt::Horizontal ? iconLayoutColumns() : iconLayoutRows());
     // Side by side: the right panel names its header rows on its right.
     panelB_.canvas->setIdentNamesOnRight(orientation == Qt::Horizontal);
-}
-
-void MainWindow::promptForGainDb() {
-    bool ok = false;
-    double value = QInputDialog::getDouble(this, "Set Gain", "Gain (dB):", app_->display.gainDb, -6.0, 24.0, 1, &ok);
-    if (ok) setGainDb(value);
 }
 
 void MainWindow::resetSplitToHalf() {
@@ -9866,76 +9884,8 @@ void MainWindow::setAmplitudeProcessing(const segy::AmplitudeProcessing& process
 
 void MainWindow::refreshAmplitudeProcessingControls() {
     agcAction_->setChecked(app_->display.processing.agcEnabled);
+    if (displayParametersDialog_ && displayParametersDialog_->isVisible()) displayParametersDialog_->refreshFromAppState();
     if (reversePolarityAction_) reversePolarityAction_->setChecked(app_->display.reversePolarity);
-}
-
-void MainWindow::openAgcSettings() {
-    segy::AmplitudeProcessing processing = app_->display.processing;
-    QDialog dialog(this);
-    dialog.setWindowTitle("AGC");
-    QFormLayout* form = new QFormLayout(&dialog);
-    QDoubleSpinBox* window = new QDoubleSpinBox();
-    window->setRange(4.0, 20000.0);
-    window->setDecimals(0);
-    window->setSingleStep(50.0);
-    window->setSuffix(" ms");
-    window->setValue(processing.agcWindowMs);
-    window->setToolTip("Window: length of the RMS window centred on each sample");
-    QDoubleSpinBox* level = new QDoubleSpinBox();
-    level->setRange(1.0, 100.0);
-    level->setDecimals(0);
-    level->setSingleStep(5.0);
-    level->setSuffix(" %");
-    level->setValue(processing.agcLevelPercent);
-    level->setToolTip("Level: where each window's RMS lands, in percent of the maximum amplitude on the colour "
-                      "scale or wiggle excursion (the toolbar gain still applies on top)");
-    form->addRow("Window", window);
-    form->addRow("Level (% of max amplitude)", level);
-    QLabel* hint = new QLabel("Display only, on the fly: no new dataset. Processing > Amplitude Processing... writes one.");
-    hint->setWordWrap(true);
-    hint->setStyleSheet(themed("color: #9a9ca3; font-size: 11px;"));
-    form->addRow(hint);
-    QDialogButtonBox* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    form->addRow(buttons);
-    if (dialog.exec() != QDialog::Accepted) return;
-    processing.agcWindowMs = window->value();
-    processing.agcLevelPercent = level->value();
-    processing.agcEnabled = true; // setting it means wanting to see it
-    processing.gainCurveEnabled = false;
-    setAmplitudeProcessing(processing);
-}
-
-
-void MainWindow::zoomToBox() {
-    if (app_->loaded && app_->viewLocked) {
-        flashStatusMessage("View is locked (Lock View)");
-        return;
-    }
-    // No box yet: switch to Box Select and zoom as soon as one is drawn.
-    const SelectionBox* activeNow = activeBox(*app_);
-    if (app_->loaded && (!activeNow || !activeNow->complete)) {
-        pendingBoxZoom_ = true;
-        if (!boxSelectAction_->isChecked()) boxSelectAction_->trigger();
-        flashStatusMessage("Draw a box to zoom");
-        return;
-    }
-    // Locked panels: zoom each target panel to its *own* active, completed
-    // box (if it has one) -- not a shared box, since the two panels can hold
-    // different datasets with entirely different trace/sample ranges.
-    for (Panel* p : targetPanels()) {
-        if (p->app.viewLocked) continue;
-        const SelectionBox* box = activeBox(p->app);
-        if (!box || !box->complete) continue;
-        p->app.zoomHistory.push_back(p->app.view);
-        p->app.view.traceStart = std::min(box->traceA, box->traceB);
-        p->app.view.traceEnd = std::max(box->traceA, box->traceB);
-        p->app.view.sampleStart = std::min(box->sampleA, box->sampleB);
-        p->app.view.sampleEnd = std::max(box->sampleA, box->sampleB);
-        segy::clampView(p->app.view, p->app.foreground->traceCount, p->app.foreground->binHeader.samplesPerTrace);
-    }
-    refreshToolChrome();
 }
 
 void MainWindow::sendZoomToOtherPanel() {
@@ -10000,7 +9950,6 @@ void MainWindow::moozBack() {
 
 void MainWindow::refreshToolChrome() {
     // Zoom is always available with data: without a box it starts one.
-    zoomAction_->setEnabled(app_->loaded && !app_->viewLocked);
     moozAction_->setEnabled(!app_->zoomHistory.empty() && !app_->viewLocked);
     for (Panel* p : {&panelA_, &panelB_}) p->canvas->update();
     canvas_->refreshStatusBar();
@@ -10732,7 +10681,6 @@ void MainWindow::computeAndShowOctaveBands(Panel* sourcePanel, int minFreqHz, in
 
             double step = double(t1 - t0) / double(decodeCount);
             std::vector<std::vector<float>> rawTraces(static_cast<size_t>(decodeCount));
-            int sampleSize = segy::sampleFormatSizeBytes(ds->binHeader.formatCode);
             for (int i = 0; i < decodeCount; ++i) {
                 int64_t traceIdx = std::min<int64_t>(t0 + int64_t((double(i) + 0.5) * step), t1 - 1);
                 rawTraces[size_t(i)].resize(size_t(visibleSamples));
@@ -11428,6 +11376,7 @@ void MainWindow::openPreferencesDialog() {
         std::stable_sort(items.begin(), items.end(), [](const ToolbarItemInfo& a, const ToolbarItemInfo& b) {
             return order.indexOf(a.category) < order.indexOf(b.category);
         });
+        prefs_.datasetLabelPosition = datasetLabelPosition_;
         preferencesDialog_ = new PreferencesDialog(prefs_, items, this);
         preferencesDialog_->setAppliedCallback([this](const Preferences& newPrefs) {
             // Skipped traces and Min correlation are edited in the Signal/Noise window, not here.
@@ -11437,6 +11386,7 @@ void MainWindow::openPreferencesDialog() {
             prefs_.signalNoise.nskip = nskip;
             prefs_.signalNoise.ccmin = ccmin;
             applyToolbarPosition(prefs_.toolbarPosition); // also applies prefs_.drawerPosition
+            applyDatasetLabelPosition(prefs_.datasetLabelPosition);
             savePreferences();
             refreshRecomputeButtons();
         });
@@ -14168,6 +14118,9 @@ void MainWindow::registerDataset(std::shared_ptr<Dataset> dataset) {
         flashStatusMessage("ZGY: the vertical unit is not stated in the file; shown as ms (Text Header has the details)");
     }
 #endif
+    // A file opened by the user (not a computed result): 3D data gets the
+    // Survey Map, 2D is just loaded. The check runs on a worker thread.
+    if (dataset->processingHistory.empty() && dataset->attribute.empty()) startSurveyMap(dataset, SurveyFields{}, true);
     datasetPool_.push_back(std::move(dataset));
     refreshAllDatasetSlotNames();
     refreshDatasetManager();
@@ -14343,6 +14296,105 @@ void MainWindow::openDatasetPicker(Panel* panel, bool isForeground) {
 void MainWindow::refreshAllDatasetSlotNames() {
     panelA_.canvas->refreshDatasetSlotNames();
     panelB_.canvas->refreshDatasetSlotNames();
+}
+
+void MainWindow::openSurveyMap() {
+    if (!activePanel_->app.loaded || !activePanel_->app.foreground) {
+        flashStatusMessage("No data selected");
+        return;
+    }
+    std::shared_ptr<Dataset> ds = activePanel_->app.foreground;
+    if (activePanel_->app.flatten.active && activePanel_->app.flatten.original) ds = activePanel_->app.flatten.original;
+    // The window's fields when it already shows this dataset, else the standard ones.
+    SurveyFields fields;
+    if (surveyMapWindow_ && surveyMapWindow_->dataset() == ds.get()) fields = surveyMapWindow_->fields();
+    startSurveyMap(ds, fields, false);
+}
+
+void MainWindow::startSurveyMap(std::shared_ptr<Dataset> dataset, const SurveyFields& requested, bool onOpen) {
+    if (!dataset || dataset->traceCount <= 0) return;
+    const int generation = ++surveyScanGeneration_;
+    if (!onOpen) {
+        if (!surveyMapWindow_) {
+            surveyMapWindow_ = new SurveyMapWindow(this);
+            surveyMapWindow_->setFieldsChangedCallback([this](const SurveyFields& f) {
+                if (surveyMapWindow_ && surveyMapWindow_->datasetPtr()) startSurveyMap(surveyMapWindow_->datasetPtr(), f, false);
+            });
+        }
+        surveyMapWindow_->setScanning(QString("Reading %1 traces...").arg(dataset->traceCount));
+        surveyMapWindow_->show();
+        surveyMapWindow_->raise();
+        surveyMapWindow_->activateWindow();
+    }
+    std::thread([this, dataset, requested, onOpen, generation]() {
+        QElapsedTimer timer;
+        timer.start();
+        SurveyFields fields = requested;
+        // The standard fields: X/Y from the first pair that is filled in.
+        const bool standardRequest = requested == SurveyFields{};
+        if (standardRequest && !dataset->isZgy()) {
+            for (const char* pair : {"CDP", "SOU", "REC"}) {
+                fields.xyPair = pair;
+                const std::vector<segy::SurveyPoint> probe = surveyPointsOf(*dataset, fields, 512);
+                if (std::any_of(probe.begin(), probe.end(), [](const segy::SurveyPoint& p) { return p.x != 0.0 || p.y != 0.0; })) break;
+                fields.xyPair = "CDP";
+            }
+        }
+        if (dataset->isZgy()) fields.autoSwap = false; // the file says which are the inlines
+        if (onOpen && dataset->traceCount > 8192) {
+            // Quick look: a spread sample says 2D or 3D in milliseconds.
+            const segy::SurveyMap quick = segy::buildSurveyMap(surveyPointsOf(*dataset, fields, 4096), fields.autoSwap);
+            if (!quick.is3D) return;
+        }
+        auto points = std::make_shared<std::vector<segy::SurveyPoint>>(surveyPointsOf(*dataset, fields, -1));
+        segy::SurveyMap map = segy::buildSurveyMap(*points, fields.autoSwap);
+        if (map.swapped) {
+            // Show the swap where it happened: in the Inline and Crossline boxes.
+            std::swap(fields.inlineKey, fields.crosslineKey);
+            for (segy::SurveyPoint& p : *points) std::swap(p.inl, p.xl);
+        }
+        perfLog(QString("survey map %1: %2 ms (%3 traces)")
+                    .arg(QString::fromStdString(dataset->name))
+                    .arg(timer.elapsed())
+                    .arg(dataset->traceCount));
+        if (onOpen && !map.is3D) return;
+        QMetaObject::invokeMethod(
+            this,
+            [this, dataset, fields, map = std::move(map), points, onOpen, generation]() {
+                if (generation != surveyScanGeneration_) return; // a newer request
+                if (!surveyMapWindow_) {
+                    surveyMapWindow_ = new SurveyMapWindow(this);
+                    surveyMapWindow_->setFieldsChangedCallback([this](const SurveyFields& f) {
+                        if (surveyMapWindow_ && surveyMapWindow_->datasetPtr()) {
+                            startSurveyMap(surveyMapWindow_->datasetPtr(), f, false);
+                        }
+                    });
+                }
+                surveyMapWindow_->setResult(dataset, fields, map, points);
+                if (onOpen) {
+                    flashStatusMessage(QString("3D survey: inlines %1-%2, crosslines %3-%4 (View > Survey Map)")
+                                           .arg(map.inlineMin)
+                                           .arg(map.inlineMax)
+                                           .arg(map.crosslineMin)
+                                           .arg(map.crosslineMax));
+                    surveyMapWindow_->show();
+                    surveyMapWindow_->raise();
+                }
+                refreshSurveyMapView();
+            },
+            Qt::QueuedConnection);
+    }).detach();
+}
+
+void MainWindow::refreshSurveyMapView() {
+    if (!surveyMapWindow_ || !surveyMapWindow_->isVisible()) return;
+    const AppState& app = activePanel_->app;
+    if (!app.loaded || !app.foreground || app.xf.active || app.flatten.active ||
+        app.foreground.get() != surveyMapWindow_->dataset()) {
+        surveyMapWindow_->setViewTraces(0, 0);
+        return;
+    }
+    surveyMapWindow_->setViewTraces(int64_t(std::floor(app.view.traceStart)), int64_t(std::ceil(app.view.traceEnd)));
 }
 
 void MainWindow::runBackgroundTask(const QString& label, std::function<void()> backgroundWork,

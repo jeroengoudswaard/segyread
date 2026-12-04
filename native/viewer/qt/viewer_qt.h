@@ -6,6 +6,7 @@
 // unchanged -- Qt's job here is strictly window/menu/dialog/text/threading.
 #pragma once
 
+#include <QMouseEvent>
 #include <QColor>
 #include <QDialog>
 #include <QImage>
@@ -92,6 +93,19 @@ class ZgyVolume;
 }
 
 namespace segyqt {
+
+class SurveyMapWindow;
+struct SurveyFields;
+
+// Qt 5 (Rocky/RHEL 8) and Qt 6: a mouse event's position.
+#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+inline QPointF eventPos(const QMouseEvent* e) { return e->localPos(); }
+inline QPointF eventGlobalPos(const QMouseEvent* e) { return e->screenPos(); }
+#else
+inline QPointF eventPos(const QMouseEvent* e) { return e->position(); }
+inline QPointF eventGlobalPos(const QMouseEvent* e) { return e->globalPosition(); }
+#endif
+
 
 // Opt-in profiling (see native/README.md, "Profiling"): with the
 // environment variable SEGYREAD_PROFILE set to a file path, loads,
@@ -212,6 +226,8 @@ struct Preferences {
     // NSKIP=3 IRANSK=2 SPECTR TCROSS=BASIC SHMAX=30 CCMIN=0.3, cosine-squared
     // window 5% flat, normalise and remove DC on.
     segy::SigcorParams signalNoise;
+    // Where the dataset name sits on the seismic (was View > Dataset Labels).
+    DatasetLabelPosition datasetLabelPosition = DatasetLabelPosition::TopLeft;
 };
 
 // One toolbar button as Preferences lists it: stable id + display label.
@@ -1023,6 +1039,10 @@ private:
 // Copies a table (with its column headers) as tab-separated text.
 void copyTableToClipboard(QTableWidget* table);
 
+// Every result window's Recompute: orange when the settings (or the data)
+// differ from what is on screen, plain when it is up to date.
+void styleRecomputeButton(QPushButton* button, bool useful);
+
 class PreferencesDialog : public QDialog {
 public:
     // `toolbarItems`: every toolbar button, in toolbar order, for the
@@ -1037,6 +1057,7 @@ private:
     QRadioButton* drawerLeftRadio_ = nullptr;
     QRadioButton* drawerRightRadio_ = nullptr;
     QSpinBox* uiScaleSpin_ = nullptr;
+    QComboBox* datasetLabelCombo_ = nullptr;
     // Signal/Noise parameters that are not in the Signal/Noise window.
     segy::SigcorParams initialSignalNoise_;
     QComboBox* snMethodCombo_ = nullptr;
@@ -1089,9 +1110,11 @@ private:
     QTableWidget* rawTable_ = nullptr; // every 2- and 4-byte word, unnamed
 };
 
-// View > Display Parameters: display mode, wiggle fill and centre line,
-// gain and polarity -- every control does something. The mode and gain stay
-// in sync with the toolbar and View menu through the callbacks below.
+// View > Display Parameters: everything about how the seismic looks in one
+// place -- display mode, colour map, wiggle fill and centre line, gain,
+// clip, AGC, polarity, and the scale bar with its trace spacing. Every change shows at once (Close, no OK/Apply); it
+// always edits the active panel (setAppState when opened). The mode and gain
+// stay in sync with the toolbar and View menu through the callbacks below.
 class DisplayParametersDialog : public QDialog {
 public:
     explicit DisplayParametersDialog(AppState& app, QWidget* parent = nullptr);
@@ -1111,12 +1134,21 @@ public:
     // toolbar icon, View menu, amplitude scale, and canvas all stay in
     // sync too -- same reasoning as setGainChangedCallback above.
     void setModeChangedCallback(std::function<void(segy::SeismicDisplayMode)> callback);
+    // After a change: MainWindow syncs the Reverse Polarity button, the
+    // colour bar, and repaints.
+    void setAppliedCallback(std::function<void()> callback) { onApplied_ = std::move(callback); }
+    void setClipRequestedCallback(std::function<void()> callback) { onClipRequested_ = std::move(callback); }
+    // AGC on/off, window or level changed (MainWindow::setAmplitudeProcessing).
+    void setProcessingChangedCallback(std::function<void(const segy::AmplitudeProcessing&)> callback) {
+        onProcessingChanged_ = std::move(callback);
+    }
+    void setAppState(AppState& app);
 
 protected:
     void showEvent(QShowEvent* event) override;
 
 private:
-    AppState& app_;
+    AppState* app_;
     QRadioButton* variableDensityRadio_ = nullptr;
     QRadioButton* wiggleRadio_ = nullptr;
     QCheckBox* reversePolarityCheck_ = nullptr;
@@ -1124,10 +1156,21 @@ private:
     QCheckBox* positiveFillCheck_ = nullptr;
     QCheckBox* negativeFillCheck_ = nullptr;
     QDoubleSpinBox* gainSpin_ = nullptr;
+    QComboBox* colorScaleCombo_ = nullptr;
+    QCheckBox* flipColorCheck_ = nullptr;
+    QCheckBox* agcCheck_ = nullptr;
+    QCheckBox* scaleBarCheck_ = nullptr;
+    QDoubleSpinBox* traceSpacingSpin_ = nullptr;
+    QDoubleSpinBox* agcWindowSpin_ = nullptr;
+    QDoubleSpinBox* agcLevelSpin_ = nullptr;
+    bool syncing_ = false;
+    std::function<void(const segy::AmplitudeProcessing&)> onProcessingChanged_;
     std::function<void(double)> onGainChanged_;
     std::function<void(segy::SeismicDisplayMode)> onModeChanged_;
+    std::function<void()> onApplied_;
+    std::function<void()> onClipRequested_;
 
-    void updateWiggleEnabled();
+    void updateEnabled();
     void applySettings();
 };
 
@@ -1686,9 +1729,6 @@ public:
     // Linked crosshair: the other panel's cursor position (trace index and
     // time in ms), drawn as a dashed crosshair; valid = false hides it.
     void setLinkedCrosshair(bool valid, double traceCoord, double timeMs);
-    // Fires when a selection box has just been completed (Zoom without a
-    // box: zoom as soon as the box is drawn).
-    void setBoxCompletedCallback(std::function<void()> callback);
     // Pick tool: a left click at (trace, sample) on the plot; MainWindow adds
     // the anchor and fills the picks. Right click: remove the nearest anchor.
     void setPickCallback(std::function<void(double traceCoord, double sampleCoord, bool remove)> callback);
@@ -1698,7 +1738,6 @@ private:
     bool linkedCrosshairValid_ = false;
     double linkedTraceCoord_ = 0.0;
     double linkedTimeMs_ = 0.0;
-    std::function<void()> onBoxCompleted_;
     std::function<void(double, double, bool)> onPick_;
     bool refuseIfViewLocked(); // flashes a status message when locked
     // Zoom gestures (see native/README.md, "Zoom"): a left-drag rubber band
@@ -1922,7 +1961,6 @@ private:
     void syncLockedView(Panel* source);
     void setActivePanel(Panel* panel);
 
-    QAction* zoomAction_ = nullptr;
     QAction* moozAction_ = nullptr;
     QAction* fullViewAction_ = nullptr;
     QAction* panAction_ = nullptr;
@@ -1968,7 +2006,6 @@ private:
     // the legend, canvases, and the AGC toggle's checked state.
     void setAmplitudeProcessing(const segy::AmplitudeProcessing& processing);
     void openAmplitudeProcessingDialog();
-    void openAgcSettings();
     // Re-syncs agcAction_ to the active panel's settings.
     void refreshAmplitudeProcessingControls();
 
@@ -2045,7 +2082,6 @@ private:
     void setDatasetDomain(Panel* panel, bool depth);
     void openTimeDepthConversion();
     QAction* linkedCrosshairAction_ = nullptr;
-    bool pendingBoxZoom_ = false; // Zoom clicked without a box: zoom once one is drawn
     void sendZoomToOtherPanel();
     void sendDisplayToOtherPanel();
     QAction* signalNoiseAction_ = nullptr;
@@ -2117,7 +2153,7 @@ private:
     // one and only source of truth for its visibility.
     QAction* sidebarToggleAction_ = nullptr;
 
-    // Right dock: relocated hover info plus a QC Notes placeholder -- see
+    // Right dock: relocated hover info -- see
     // native/README.md. The amplitude scale legend used to live here too;
     // it's now an overlay on the canvas itself (see AmplitudeScaleWidget).
     // "Right dock"/"drawer" both refer to this same QDockWidget -- Qt's own
@@ -2233,7 +2269,6 @@ private:
     // Shared by the Idents toolbar button's popup and View > Idents.
     void populateIdentsMenu(QMenu& menu);
     // Shared by the gain value label's right-click and View > Gain.
-    void promptForGainDb();
     // Shared by the Split View button's right-click and View > Split Layout.
     void setSplitOrientation(Qt::Orientation orientation);
     // Forces splitter_ to an even 50/50 split along its current
@@ -2256,7 +2291,6 @@ private:
     void openFileWithAnalysis();
     // File > Print and Export: the active panel's view on a page.
     void openPrintDialog();
-    void zoomToBox();
     void moozBack();
     void refreshToolChrome();
     void refreshWindowTitle();
@@ -2391,6 +2425,16 @@ private:
     // it's safe to read a Dataset's mmap'd `file` (read-only, same as
     // the pyramid builder's own worker threads already do concurrently)
     // and to call plain file I/O (segy::writeSegyFile), nothing more.
+    // View > Survey Map (survey_map_window.h): reads one point per trace
+    // on a worker thread and shows the map. `onOpen`: the automatic check
+    // when a file is opened -- a quick look at a spread sample first, and
+    // the map only when the data reads as 3D (2D is just loaded).
+    SurveyMapWindow* surveyMapWindow_ = nullptr;
+    int surveyScanGeneration_ = 0;
+    void startSurveyMap(std::shared_ptr<Dataset> dataset, const SurveyFields& fields, bool onOpen);
+    void openSurveyMap();
+    void refreshSurveyMapView(); // the traces on screen, in orange
+
     void runBackgroundTask(const QString& label, std::function<void()> backgroundWork,
                             std::function<void()> uiCompletion);
     void updateBackgroundTaskStatusBar();

@@ -83,7 +83,10 @@ history (`DOMAIN: DEPTH`).
   Zoom / Full View / Axis Ranges…, middle-drag pans, Backspace / Home (R).
   Don't add per-window zoom buttons again.
 - **Menus**: File, View, Analysis, Processing, Horizons, Window, Help. No
-  placeholder items that do nothing. Ellipsis only when a dialog asks for
+  placeholder items that do nothing, and no item that only repeats a
+  gesture or another control. How the seismic looks lives in one place,
+  Display Parameters (mode, colour map, wiggle, gain, clip, AGC, polarity,
+  scale bar); preferences that are set once go to Preferences. Ellipsis only when a dialog asks for
   input first. Analyses open their result directly; parameters live in the
   result window.
 - **Words**: tooltips "Name: what it does"; re-run buttons "Recompute";
@@ -158,13 +161,13 @@ non-modal, the hook couldn't accept it), Calculator, Time-Depth.
   commit alone too. Probable cause: `std::normal_distribution` gives
   different noise on MSVC. Fix: seed a fixed sequence the test controls. It passes on
   Linux/GCC (Rocky build: 0 failures), which confirms the MSVC cause.
-- **Reverse Polarity sync:** ticking it in Display Parameters updates the
-  display but not the optional Reverse Polarity toolbar toggle
-  (`reversePolarityAction_`).
+- **Print in wiggle mode:** Print and Export always draws variable
+  density, even when the panel shows wiggles (found in the 2026-12-03
+  interface audit; see the README section "Interface audit").
 - **Slow spots on the 6 GB file:** loading a whole-file result back in
   takes 5–9 s; drawing Octave Bands stalls the UI for about 0.18 s;
   Bandpass, Calculator and Time-Depth are not yet timed (see above).
-- Recommended order: the two small fixes first, then the Basemap (item 1
+- Recommended order: the small fixes first, then the Basemap (item 1
   under "Missing" below).
 
 **Inconsistencies left in the UI**
@@ -175,8 +178,8 @@ non-modal, the hook couldn't accept it), Calculator, Time-Depth.
 - Custom-painted text uses several pixel sizes (10–12 px) next to the
   system font; a small type scale would tidy this.
 - Parameter dialogs use OK/Apply/Cancel, result windows use Recompute;
-  fine, but the Display Parameters dialog is still bound to the panel it
-  was first opened from (known limitation).
+  Display Parameters applies every change at once and always edits the
+  active panel (December 2026 simplification pass).
 - Theme switching needs a restart (icons and inline styles are built once).
 - Toolbar buttons can be hidden or (optional ones) added, not reordered.
 
@@ -203,7 +206,9 @@ non-modal, the hook couldn't accept it), Calculator, Time-Depth.
 ## Missing compared with other 2D tools (simplest and most useful first)
 
 1. **Basemap**: a small map of the line(s) from CDP X/Y, with line
-   intersections — orientation and line ties.
+   intersections — orientation and line ties. (3D data has the Survey Map
+   now, View > Survey Map, COPILOT 73; the 2D line map is still open and
+   could reuse `viewer/survey_map` and its window.)
 2. **SEG-Y import options**: done -- header mapping with templates, trace
    selection, rev 2 data start and extended text headers (File > Open with
    Analysis). Still open: little-endian data, SU files (COPILOT 64).

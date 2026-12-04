@@ -459,8 +459,9 @@ smoothing (the opposite call from variable density, on purpose: a wiggle
 plot is supposed to show the actual sample-to-sample shape, not an
 interpolated one) — with an optional infill (classic "variable area"
 style: solid black, positive excursions only). Toggled via **View >
-Seismic Display** (a real, working submenu, unlike the placeholder items
-elsewhere in that menu) and a separate **View > Wiggle Infill** checkbox.
+Seismic Display**; the fill is set in Display Parameters (Positive Fill,
+Negative Fill). The separate View > Wiggle Infill switch was removed in the
+December 2026 interface audit (see "Interface audit").
 
 New shared files, `viewer/wiggle.h`/`.cpp`, follow the exact same split as
 `chrome.h`/`.cpp`: pure geometry computation here (unit-tested from
@@ -4119,6 +4120,141 @@ image area (strong indirect evidence `pixelForData`'s inset math is
 correct, since any offset bug would have shown the line starting above
 or extending past the image), and toggling everything back off reverted
 the layout pixel-for-pixel to the pre-feature baseline.
+
+### Simplification pass (December 2026)
+
+The brief: as intuitive as possible, no manual needed, no menu items that
+aren't needed, put things together that belong together ("be Jony Ive").
+One place per idea; changes show at once.
+
+- **Display Parameters is the one place for how the seismic looks**:
+  display mode, colour map (with preview swatches and Flip -- before only
+  on the colour bar's right-click menu, which nobody finds), wiggle fill
+  and centre line, gain with Clip..., AGC on/off with its window and level,
+  polarity, and the scale bar with the trace spacing it is drawn from. One
+  labelled row per idea; controls that don't apply are greyed (colour map
+  in Wiggle, wiggle fill in Variable Density, AGC window/level while AGC is
+  off). Every change applies at once (Close, no OK/Apply/Cancel), and it
+  always edits the active panel (`setAppState` when opened; it used to be
+  bound to the panel it was first opened from). The colour maps come from
+  one shared table (`kColorScales`) used by the colour bar menu too.
+- **Gone from the View menu**: Zoom to Box (a drag on the seismic zooms;
+  the action, its draw-a-box-first mode and the canvas's box-completed
+  callback are removed), Set Gain... (type it in Display Parameters),
+  Clip... and Reverse Polarity in Amplitude (both in Display Parameters;
+  the optional Reverse Polarity toolbar button stays), AGC Window and
+  Level... (in Display Parameters; the separate AGC dialog is removed),
+  Scale Bar and Trace Spacing... (in Display Parameters), Dataset Labels
+  (now Preferences > Dataset Name on the Display). View > Amplitude keeps
+  the three quick ones: Increase (+), Decrease (-), AGC.
+- **Right-clicks that opened small dialogs now open Display Parameters**:
+  the AGC toolbar button and the gain value label.
+- **Preferences**: "Drawer Position" is "Sidebar Position" (the name used
+  everywhere else); UI Scaling is not shown on Windows, where it can't be
+  set.
+- **Survey Map**: field choices apply at once (no Recompute); no "Longest
+  lines are inlines" box -- when the first read swaps the two fields, the
+  Inline and Crossline boxes show the swap, and a hand-made choice is used
+  as chosen; the field row is hidden for ZGY; no orange tint when every
+  trace is on screen (it would hide the fold and say nothing); the info is
+  two short lines (what the survey is; how it is filled and laid out).
+
+Verified by screenshot (menu tree dumped, Display Parameters, Preferences,
+Survey Map on F3). Not click-tested: each control's live effect (the
+wiring is the same calls the removed menu items and dialogs made).
+
+### Survey Map: 3D data gets a map of its ranges (View > Survey Map)
+
+The user's brief: when the loaded data is 3D, a map to inspect which inline
+and crossline ranges there are; 2D is just loaded. The same code for SEG-Y
+and ZGY; the inline/crossline and X/Y fields user-selectable; the outline
+oriented by the chosen X/Y; "typically the longest orientation is the
+inline". After Ewoud's segy_reader map tab (fold grid per cell, corners),
+much smaller.
+
+- **Core, Qt-free** (`viewer/survey_map.{h,cpp}`, `testSurveyMap` in
+  segytest, 23 checks): one `SurveyPoint` (inline, crossline, X, Y) per
+  trace in, a `SurveyMap` out -- ranges with their step (gcd of the
+  differences), distinct counts, a fold grid per (inline, crossline) cell
+  binned to at most 1024 cells per axis, filled positions, a least-squares
+  affine fit (inline, crossline) -> (X, Y) with its rms misfit, the four
+  corners, bin sizes, line lengths and the inline azimuth.
+- **2D or 3D**: 2D when one inline or one crossline number, when the two
+  numbers change together (distinct pairs <= the larger distinct count + 1:
+  a single line), or when the X/Y positions lie on one line (minor/major
+  spread < 0.02). Otherwise 3D. The reason is shown.
+- **Longest lines are the inlines** (a tick, on by default for SEG-Y):
+  when the lines read from the "Inline" field are shorter than the
+  crosslines (in metres from the fit, or in positions without X/Y), the two
+  roles are swapped and the info line says so. ZGY: off -- the file states
+  which axis is the inline.
+- **Points**: SEG-Y from the trace headers at the chosen standard positions
+  (Inline/Crossline from Inline 189, Crossline 193, CDP 21, FFID 9,
+  Channel 13, Shotpoint 17 or 197; X/Y from CDP, Source or Receiver X/Y
+  with the coordinate scalar, or none). Files with other positions are
+  mapped first with File > Open with Analysis (their copy has the fields at
+  the standard positions). The default X/Y is the first of CDP, Source,
+  Receiver that is filled in. ZGY: inline/crossline numbers and world X/Y
+  from the volume's geometry -- no headers.
+- **When it opens**: every file the user opens (not computed results or
+  attributes) gets a check on a worker thread of its own (not
+  `runBackgroundTask`, so it never blocks the user's processing): above
+  8192 traces a spread pseudo-random sample of 4096 headers first, and the
+  whole file only when that reads as 3D. 3D opens the Survey Map window and
+  says "3D survey: inlines ... (View > Survey Map)" in the status bar; 2D
+  shows nothing. View > Survey Map opens it for any dataset (2D shows the
+  reason and invites choosing other fields).
+- **Drawing** (`viewer/qt/survey_map_window.{h,cpp}`, a `ZoomableChart`:
+  the app's zoom gestures, kept at 1:1 X/Y aspect in `viewChanged`): the
+  fold cells as one image under the affine transform (crisp at any zoom),
+  the outline through the corner cell edges, the first inline drawn
+  thicker (which way the inlines run), a label per corner (IL, XL, X, Y),
+  and the cells holding the traces on screen in the active panel tinted
+  orange (updated on every view change). Without X/Y: crossline across,
+  inline up. Hover: inline, crossline, X, Y, fold. Fold colours are one
+  hue, darker to lighter blue (data colours, not themed).
+- **Timing**: F3 `Seismic_data.sgy` (600,515 traces, 667 MB) 0.19 s for the
+  whole scan and map; Volve ZGY (232,925 traces) 0.09 s.
+
+Verified by screenshot: F3 `Seismic_data.sgy` (inlines 100-750,
+crosslines 300-1250, 97.0 % filled -- the missing corner shows as the notch
+it is -- bins 25 x 25 m, azimuth 88.4 deg; zoomed in, the inlines on screen
+as an orange band); `Seismic.sgy` (steps 2 and 2 found, bins 50 x 50 m);
+Volve ZGY (rotated outline, inlines 7.55 km, crosslines 4.80 km, 100 %);
+PARAGON and the F3 prestack line (one inline) open without a map, and View >
+Survey Map on PARAGON says "2D data: one inline number". Not verified: the
+no-X/Y drawing and the swap on real data (both unit-tested only), and
+prestack 3D with fold > 1 on real data.
+
+### Interface audit (December 2026)
+
+Every menu, toolbar button, context menu and dialog control was checked
+for doing what it says: the menu tree dumped from the running app, dialogs
+captured in wiggle mode, and a script that lists every dialog control
+whose value nothing reads. Changed:
+
+- **View > Wiggle Infill removed.** It was a master switch over Display
+  Parameters' Positive/Negative Fill (three controls for one thing) and did
+  nothing at all in Variable Density. `DisplaySettings::wiggleInfill` is
+  gone; the fill boxes alone decide.
+- **Lock Scale removed** from the colour bar's right-click menu: it set
+  `DisplaySettings::clipLocked`, which nothing read.
+- **Display Parameters**: its tooltip promised colours and clip (those are
+  on the colour bar's menu); it now says display mode, wiggle fill, gain
+  and polarity. OK/Apply now also update the Reverse Polarity toolbar
+  button and repaint both panels (an applied callback), fixing the
+  out-of-sync button noted in CLAUDE.md.
+- **A file that cannot be opened now says so** in a message box with the
+  loader's reason (it used to go to stderr only, leaving the panel as it
+  was without a word).
+- Unused locals (compiler warnings) and comments about a "QC Notes"
+  placeholder that no longer exists were removed.
+
+Checked and fine: every dialog member control is read or connected; the
+Fence already reports a missing Background in the status bar; the Trace
+Inspector's byte order re-reads the bytes. Still open (not a dead control,
+a gap): Print and Export always draws variable density, also when the
+panel shows wiggles.
 
 ## Trade-offs and honest limitations
 

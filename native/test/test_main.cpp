@@ -25,6 +25,7 @@
 #include "renderer.h"
 #include "header_fields.h"
 #include "print_layout.h"
+#include "survey_map.h"
 #ifdef SEGY_HAVE_ZGY
 #include "api.h"
 #include "zgy_volume.h"
@@ -2813,6 +2814,90 @@ static void testPrintLayout() {
 // ZGY volume (zgy_volume.h): a cube written here with OpenZGY, 70 x 90 x
 // 100 (crossing the 64-sample bricks), value 10000 i + 100 j + k at index
 // (i, j, k); inline numbers 100, 102, ..., crosslines 500, 501, ...
+static void testSurveyMap() {
+    // A rotated 3D survey: inlines 100..140 step 2, crosslines 1000..1199,
+    // bins 25 m (inline spacing) x 12.5 m (crossline spacing), the inline
+    // direction (increasing crossline) at azimuth 30 degrees.
+    const double az = 30.0 * 3.14159265358979323846 / 180.0;
+    auto xyOf = [&](double il, double xl, double* x, double* y) {
+        const double u = (xl - 1000.0) * 12.5, v = (il - 100.0) / 2.0 * 25.0;
+        *x = 500000.0 + u * std::sin(az) + v * std::cos(az);
+        *y = 6000000.0 + u * std::cos(az) - v * std::sin(az);
+    };
+    std::vector<segy::SurveyPoint> pts;
+    for (int il = 100; il <= 140; il += 2) {
+        for (int xl = 1000; xl < 1200; ++xl) {
+            segy::SurveyPoint p;
+            p.inl = il;
+            p.xl = xl;
+            xyOf(il, xl, &p.x, &p.y);
+            pts.push_back(p);
+            if (il == 120 && xl == 1100) pts.push_back(p); // fold 2 at one position
+        }
+    }
+    segy::SurveyMap m = segy::buildSurveyMap(pts, true);
+    CHECK(m.is3D && !m.swapped);
+    CHECK(m.inlineMin == 100 && m.inlineMax == 140 && m.inlineStep == 2 && m.inlineCount == 21);
+    CHECK(m.crosslineMin == 1000 && m.crosslineMax == 1199 && m.crosslineStep == 1 && m.crosslineCount == 200);
+    CHECK(m.na == 21 && m.nb == 200 && m.maxFold == 2 && m.occupiedCells == 21 * 200);
+    CHECK(m.expectedPositions == 21 * 200 && m.occupiedPositions == 21 * 200);
+    CHECK(m.hasXY && m.misfitRms < 1e-6);
+    CHECK_NEAR(m.inlineSpacing, 25.0, 1e-6);
+    CHECK_NEAR(m.crosslineSpacing, 12.5, 1e-6);
+    CHECK_NEAR(m.inlineAzimuth, 30.0, 1e-6);
+    CHECK_NEAR(m.inlineLength, 199 * 12.5, 1e-6);
+    double x = 0, y = 0, ex = 0, ey = 0;
+    xyOf(140, 1199, &ex, &ey);
+    CHECK_NEAR(m.corners[2].x, ex, 1e-4);
+    CHECK_NEAR(m.corners[2].y, ey, 1e-4);
+    m.worldXY(120, 1050, &x, &y);
+    double il = 0, xl = 0;
+    m.lineAt(x, y, &il, &xl);
+    CHECK_NEAR(il, 120.0, 1e-6);
+    CHECK_NEAR(xl, 1050.0, 1e-6);
+
+    // Binned: at most 64 cells per axis.
+    segy::SurveyMap b = segy::buildSurveyMap(pts, true, 64);
+    CHECK(b.nb <= 64 && b.cellCrosslines == 4 && b.na == 21);
+
+    // Roles read the other way round (the "inline" field holds the short
+    // lines): the longest lines become the inlines.
+    std::vector<segy::SurveyPoint> swappedPts = pts;
+    for (segy::SurveyPoint& p : swappedPts) std::swap(p.inl, p.xl);
+    segy::SurveyMap s = segy::buildSurveyMap(swappedPts, true);
+    CHECK(s.is3D && s.swapped && s.inlineMin == 100 && s.crosslineMax == 1199);
+    CHECK_NEAR(s.inlineAzimuth, 30.0, 1e-6);
+    segy::SurveyMap ns = segy::buildSurveyMap(swappedPts, false);
+    CHECK(!ns.swapped && ns.inlineMin == 1000);
+
+    // Without coordinates: still 3D from the line numbers.
+    std::vector<segy::SurveyPoint> noXy = pts;
+    for (segy::SurveyPoint& p : noXy) p.x = p.y = 0.0;
+    segy::SurveyMap n = segy::buildSurveyMap(noXy, true);
+    CHECK(n.is3D && !n.hasXY && !n.swapped);
+
+    // 2D: one inline number; both numbers counting together; X/Y on a line.
+    std::vector<segy::SurveyPoint> line;
+    for (int k = 0; k < 500; ++k) {
+        segy::SurveyPoint p;
+        p.inl = 1630;
+        p.xl = 4000 + k;
+        p.x = 1000.0 + 12.5 * k;
+        p.y = 2000.0 + 6.0 * k;
+        line.push_back(p);
+    }
+    CHECK(!segy::buildSurveyMap(line, true).is3D);
+    for (segy::SurveyPoint& p : line) p.inl = p.xl + 7;
+    CHECK(!segy::buildSurveyMap(line, true).is3D);
+    for (size_t k = 0; k < line.size(); ++k) {
+        line[k].inl = double(1 + k % 5);
+        line[k].xl = double(100 + k / 5);
+    }
+    segy::SurveyMap flat = segy::buildSurveyMap(line, true);
+    CHECK(!flat.is3D && flat.reason.find("X/Y") != std::string::npos);
+    CHECK(!segy::buildSurveyMap({}, true).is3D);
+}
+
 static void testZgyVolume() {
     const int64_t ni = 70, nj = 90, nk = 100;
     auto value = [](int64_t i, int64_t j, int64_t k) { return float(10000 * i + 100 * j + k); };
@@ -2916,6 +3001,7 @@ int main() {
     testHeaderParsing();
     testHeaderFields();
     testPrintLayout();
+    testSurveyMap();
 #ifdef SEGY_HAVE_ZGY
     testZgyVolume();
 #endif
